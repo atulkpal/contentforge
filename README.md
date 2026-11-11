@@ -1,27 +1,119 @@
-# ContentForge PC V1.4 – Instagram Recovery Build
+# ContentForge
 
-This build keeps the V1.3/V1.4 local SQLite library and downloads structure. It adds safer Instagram diagnostics, optional local Netscape-format `cookies.txt` support, and a multi-URL workflow for individual Reels/posts.
+A local-first desktop workspace for discovering, downloading and cataloguing Instagram and YouTube media, with an optional Google Sheet as a remote control surface.
 
-## Important status
-The supplied diagnostic log shows gallery-dl 1.32.19 raising `KeyError: PolarisProfilePageContentQuery` during profile extraction. This is an upstream Instagram extractor compatibility failure. This build does **not** claim to repair Instagram's changing profile GraphQL endpoint. It reports that specific failure clearly and provides a practical individual-link catalogue path while profile extraction is unavailable.
+Everything runs on your own machine. The catalogue lives in SQLite, the media lives in a folder you own, and nothing is uploaded anywhere except the spreadsheet rows you explicitly ask for.
+
+## What it does
+
+- **Catalogue** — one SQLite library for every asset: platform, creator, caption, status, local file path, carousel composition.
+- **Instagram** — collects post/Reel permalinks from a profile you have open in Chrome (via a local extension), then downloads each item with `gallery-dl`. A dedicated Chrome profile can also be driven automatically for profile discovery.
+- **YouTube** — discovers channels, playlists and individual videos through `yt-dlp` and queues them.
+- **Downloads** — sequential batches, resumable, with per-file retry and error capture.
+- **Google Sheets (optional)** — a remote inbox. Paste a URL from your phone, choose `DISCOVER` or `DOWNLOAD`, and the PC picks it up. The sheet also mirrors the whole catalogue.
+- **Local UI** — a Streamlit workspace for browsing, searching, inspecting and deleting what you collected.
+
+## What it deliberately does not do
+
+- It does not bypass private accounts, login walls, rate limits or any other access control.
+- It does not publish, repost or schedule content.
+- It does not upload your media, cookies or database anywhere.
+- It does not promise that a public post is licensed for reuse. See [Rights and legal](#rights-and-legal).
+
+## Requirements
+
+- Windows 10 or 11 (the launchers and the Chrome automation are Windows-specific; the Python modules themselves are portable)
+- Python 3.11 or newer (developed on 3.14)
+- Google Chrome, signed in to Instagram in a normal profile
+- Optional: a Google account if you want the Sheets integration
 
 ## Install
-1. Stop Streamlit with Ctrl+C.
-2. Back up your current project folder.
-3. Extract this ZIP and copy the Python files and `requirements.txt` over your existing project.
-4. Do not delete `data/` or `downloads/`; the existing database and media are preserved.
-5. Run `pip install -U -r requirements.txt`.
-6. Start with `streamlit run app.py`.
 
-## Instagram authentication
-- Preferred first attempt: fully exit Chrome (including background processes), then enable the Chrome session checkbox.
-- Alternative: export a Netscape-format Instagram `cookies.txt` file using a trusted browser extension, keep it private, and enter its local path in the app. ContentForge does not upload it.
-- Never share the cookies file. Delete it when no longer needed.
+```bat
+git clone <your-fork-url> ContentForge
+cd ContentForge
+setup_windows.bat
+```
 
-## Workaround for profile extractor failure
-Open the Instagram profile in Chrome, copy accessible Reel/post URLs, paste one URL per line into **Paste one Reel/post URL per line**, and click **Catalogue pasted Instagram links**. These individual URLs are processed independently, so one inaccessible item does not stop the rest.
+`setup_windows.bat` creates `.venv`, installs the pinned requirements, and creates `data/`, `downloads/` and `logs/`.
+
+To install manually:
+
+```bat
+py -3 -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+## Run
+
+```bat
+run_contentforge.bat
+```
+
+The app opens at `http://localhost:8501`.
+
+First run creates `data/contentforge.db`. Nothing else is required to browse and download YouTube content.
+
+## Instagram setup
+
+Two independent paths exist, and they are intentionally separate:
+
+1. **Manual collection (default).** Open Instagram in your normal Chrome profile, load a creator's grid, click the ContentForge extension, and press **Collect visible Instagram links**. The links arrive in the local bridge; import them from **Add content**.
+2. **Automatic profile discovery (optional).** ContentForge opens a dedicated Chrome profile stored in `data/instagram_browser_profile` and scans the profile you submit. Sign in there once. This profile is separate from your daily Chrome profile.
+
+Install the extension from `chrome_extension/` via `chrome://extensions` → Developer mode → **Load unpacked**.
+
+The extension can read your Instagram session cookies so the downloader can authenticate. They are written to `data/instagram_session_cookies.txt` and never leave the machine. Treat that file like a password.
+
+## Google Sheets (optional)
+
+SQLite stays the source of truth. The spreadsheet is a mirror plus a command inbox.
+
+1. Create a Google Cloud project and an OAuth **Desktop** client.
+2. Save the client JSON as `data/google_oauth_client.json`.
+3. Create a spreadsheet and put its ID in the local configuration (see `docs/setup.md`).
+4. In **Settings**, authorize and run a full catalogue sync.
+
+Inbox commands:
+
+| Command | Effect |
+|---|---|
+| `DISCOVER` | Catalogue the URL's accessible items. Profile URLs are scanned in the dedicated browser. |
+| `DOWNLOAD` | Download queued items for that row, up to the batch size. |
+| `CANCEL` | Stop that row between files. Completed files are kept. |
+| `RETRY` | Requeue only the failed items for that row. |
+
+Global `RUN` / `PAUSE` / `STOP` and the batch size live in the panels to the right of the inbox.
 
 ## Storage
-`downloads/Instagram/<creator>/` and `downloads/<Platform>/<Creator>/`.
 
-Only acquire and republish content you are authorized to use. Private content and platform access controls are not bypassed.
+```
+data/contentforge.db            catalogue (SQLite)
+data/instagram_browser_profile/ dedicated Chrome profile
+data/instagram_session_cookies.txt
+downloads/<Platform>/<Creator>/ media and gallery-dl sidecars
+logs/                            acquisition and worker logs
+```
+
+`data/`, `downloads/`, `logs/` and every credential file are Git-ignored.
+
+## Architecture
+
+See [`docs/architecture.md`](docs/architecture.md) for the module map, the data flow, and the current process model.
+
+## Project status
+
+The application works and is in daily use. It is being prepared for a public release: the remote-control path is moving out of the Streamlit process into a dedicated worker, and spreadsheet rows are gaining a stable task identity so concurrent commands cannot interfere. Until that lands, keep one ContentForge browser tab open while using the Sheets inbox — polling runs inside the UI session.
+
+## Rights and legal
+
+Only download and reuse content you are authorised to use. A public post is not a licence. Instagram's terms restrict automated access; you are responsible for complying with them and with local copyright law. This project is a personal archiving tool, not a scraper-as-a-service, and it will not be extended to defeat access controls.
+
+## Security
+
+Secrets stay local. Read [`SECURITY.md`](SECURITY.md) before using the Sheets integration on a shared machine.
+
+## Licence
+
+[MIT](LICENSE)
