@@ -19,11 +19,15 @@ st.set_page_config(
 from database import (
     initialize, add_asset, get_assets, get_stats,
     get_queued_assets, get_failed_assets, update_asset_status,
-    delete_asset, delete_creator_assets, delete_queued_assets, update_asset_identity, update_asset_metadata
+    delete_asset, delete_creator_assets, delete_queued_assets, update_asset_identity
 )
 from discovery import discover_url, DiscoveryError
 from downloader import download_asset
-from creator_identity import owner_of, should_reown, coauthor_names
+from creator_identity import owner_of, coauthor_names
+from core.acquisition import (
+    discover_source, import_items, select_assets, download_one,
+    reconcile_downloaded_creators,
+)
 from instagram_bridge import start_bridge, read_inbox, clear_inbox
 from instagram import is_profile_url, request_automatic_profile_scan, get_browser_state, clear_browser_results
 from sheets_sync import (sync_catalogue, CLIENT_FILE, TOKEN_FILE, SPREADSHEET_ID, get_inbox_rows, update_inbox_row, get_delete_requests, mark_delete_request, get_control, set_control_status, get_settings, _content_id, _metadata)
@@ -100,99 +104,11 @@ def metadata_for(asset):
     return merged
 
 
-def repair_instagram_creator(asset, downloaded_path):
-    """Use gallery-dl sidecar identity to repair creator metadata and folder placement."""
-    if str(asset.get("platform") or "").lower() != "instagram":
-        return downloaded_path, None
-    media = Path(downloaded_path)
-    side_candidates = [media.with_suffix(media.suffix + ".json"), media.with_suffix(".json")]
-    sidecar = next((x for x in side_candidates if x.is_file()), None)
-    if not sidecar:
-        return downloaded_path, None
-    try:
-        meta = json.loads(sidecar.read_text(encoding="utf-8"))
-    except Exception:
-        return downloaded_path, None
-    if not should_reown(asset):
-        # The user asked for this profile. Keep the owner and the file where the
-        # downloader put them; only record the coauthors the sidecar exposes.
-        meta.update({"username": str(asset.get("creator") or ""), "fullname": meta.get("fullname") or ""})
-        update_asset_metadata(asset["id"], json.dumps(meta, ensure_ascii=False, default=str))
-        return downloaded_path, None
-    owner = meta.get("owner") if isinstance(meta.get("owner"), dict) else {}
-    creator = str(meta.get("username") or owner.get("username") or "").strip()
-    fullname = str(meta.get("fullname") or owner.get("full_name") or "").strip()
-    if not creator:
-        return downloaded_path, None
-    safe = re.sub(r"[^A-Za-z0-9 ._'-]", "_", creator).strip(" .")[:80] or creator
-    target_dir = DOWNLOAD_ROOT / "Instagram" / safe
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target_media = target_dir / media.name
-    target_side = target_dir / sidecar.name
-    if media.resolve() != target_media.resolve():
-        if target_media.exists():
-            target_media = target_dir / f"{media.stem}_{int(datetime.now().timestamp())}{media.suffix}"
-        media.replace(target_media)
-    if sidecar.exists() and sidecar.resolve() != target_side.resolve():
-        sidecar.replace(target_dir / (target_media.name + ".json"))
-    update_asset_identity(asset["id"], platform="Instagram", creator=creator)
-    return str(target_media), {"username": creator, "fullname": fullname, **meta}
-
-
 # Reconcile downloaded Instagram identities once per Streamlit server process.
 # Previously this filesystem walk ran on every widget interaction / rerun.
 @st.cache_resource(show_spinner=False)
 def reconcile_instagram_creators_once():
-    repair_pending = False
-    for asset in get_assets():
-        if str(asset.get("platform") or "").lower() != "instagram" or str(asset.get("status") or "").lower() != "downloaded":
-            continue
-        raw_path = asset.get("file_path")
-        if not raw_path:
-            continue
-        media = Path(raw_path)
-        if not media.is_file():
-            continue
-        side_candidates = [media.with_suffix(media.suffix + ".json"), media.with_suffix(".json")]
-        sidecar = next((item for item in side_candidates if item.is_file()), None)
-        if not sidecar:
-            continue
-        try:
-            meta = json.loads(sidecar.read_text(encoding="utf-8"))
-            if not should_reown(asset):
-                # Scan-originated: requested creator owns the row and the folder.
-                # Record coauthors, but never move the media or rewrite the owner.
-                if coauthor_names(meta):
-                    meta.update({"username": str(asset.get("creator") or ""), "fullname": meta.get("fullname") or ""})
-                    update_asset_metadata(asset["id"], json.dumps(meta, ensure_ascii=False, default=str))
-                continue
-            owner = meta.get("owner") if isinstance(meta.get("owner"), dict) else {}
-            username = str(meta.get("username") or owner.get("username") or "").strip()
-            if not username:
-                continue
-            fullname = str(meta.get("fullname") or owner.get("full_name") or "").strip()
-            safe = re.sub(r"[^A-Za-z0-9 ._'-]", "_", username).strip(" .")[:80] or username
-            target_dir = DOWNLOAD_ROOT / "Instagram" / safe
-            target_dir.mkdir(parents=True, exist_ok=True)
-            target_media = target_dir / media.name
-            if media.resolve() != target_media.resolve():
-                if target_media.exists() and target_media.stat().st_size != media.stat().st_size:
-                    target_media = target_dir / f"{media.stem}_{asset['id']}{media.suffix}"
-                if not target_media.exists():
-                    media.replace(target_media)
-                else:
-                    media = target_media
-            target_side = target_media.with_suffix(target_media.suffix + ".json")
-            if sidecar.resolve() != target_side.resolve() and not target_side.exists():
-                sidecar.replace(target_side)
-            meta.update({"username": username, "fullname": fullname or meta.get("fullname", "")})
-            update_asset_metadata(asset["id"], json.dumps(meta, ensure_ascii=False), str(target_media), username)
-            if asset.get("creator") != username or str(asset.get("file_path")) != str(target_media) or "Unknown Creator" in str(asset.get("file_path")):
-                repair_pending = True
-        except Exception as repair_error:
-            print(f"ContentForge sidecar reconciliation skipped for asset {asset.get('id')}: {repair_error}")
-
-    # Sync the repair once, not on every Streamlit rerun.
+    repair_pending = reconcile_downloaded_creators()
     if repair_pending and TOKEN_FILE.exists():
         try:
             sync_catalogue(get_assets())
@@ -388,15 +304,10 @@ def poll_google_inbox():
             if str(pending.get("Status", "")).upper() == "DISCOVERING" and is_profile_url(str(pending.get("Source URL", ""))):
                 if browser_state.get("status") == "scanned":
                     found = browser_state.get("result") or []
-                    added = skipped = 0
-                    ids = []
-                    for entry in found:
-                        if add_asset(entry): added += 1
-                        else: skipped += 1
-                        ids.append(str(entry.get("extractor_id") or entry.get("source_url") or ""))
+                    imported = import_items(found)
                     update_inbox_row(pending["row"], "IMPORTED" if found else "FAILED",
-                                     f"Profile scan complete: {len(found)} links · {added} new · {skipped} duplicates" if found else browser_state.get("message", "No accessible media links found."),
-                                     ", ".join(ids)[:45000], command="")
+                                     f"Profile scan complete: {len(found)} links · {imported['added']} new · {imported['skipped']} duplicates" if found else browser_state.get("message", "No accessible media links found."),
+                                     ", ".join(imported["ids"])[:45000], command="")
                     sync_sheets_if_connected()
                     # Acknowledge the result so the dedicated worker can close
                     # this profile tab/window without losing the scan payload.
@@ -424,13 +335,9 @@ def poll_google_inbox():
                                          browser_state.get("message", "Automatic Instagram profile collection started on this PC."),
                                          content_ids_text, command="")
                         continue
-                    found = discover_url(url, 500, False, None)
-                    content_ids = [str(e.get("extractor_id") or e.get("source_url") or "") for e in found]
-                    added = skipped = 0
-                    for entry in found:
-                        if add_asset(entry): added += 1
-                        else: skipped += 1
-                    update_inbox_row(item["row"], "IMPORTED", f"Discovered {len(found)} · {added} new · {skipped} already catalogued", ", ".join(x for x in content_ids if x)[:45000], command="")
+                    found = discover_source(url, 500)
+                    imported = import_items(found)
+                    update_inbox_row(item["row"], "IMPORTED", f"Discovered {len(found)} · {imported['added']} new · {imported['skipped']} already catalogued", ", ".join(imported["ids"])[:45000], command="")
                     sync_sheets_if_connected()
                 except Exception as exc:
                     update_inbox_row(item["row"], "FAILED", str(exc)[:500], content_ids_text, command="")
@@ -453,18 +360,13 @@ def poll_google_inbox():
             try:
                 raw_ids = [x.strip() for x in content_ids_text.split(",") if x.strip()]
                 assets = get_assets()
-                selected = []
-                for asset in assets:
-                    meta = _metadata(asset)
-                    candidates = {str(asset.get("extractor_id") or ""), str(asset.get("source_url") or ""), str(_content_id(asset, meta))}
-                    if candidates.intersection(raw_ids): selected.append(asset)
+                selected = select_assets(assets, raw_ids)
                 if not selected:
-                    found = discover_url(url, 500, False, None)
-                    for entry in found: add_asset(entry)
+                    found = discover_source(url, 500)
+                    imported = import_items(found)
                     assets = get_assets()
-                    wanted = {str(e.get("extractor_id") or e.get("source_url") or "") for e in found}
-                    selected = [a for a in assets if str(a.get("extractor_id") or a.get("source_url") or "") in wanted]
-                    raw_ids = [str(e.get("extractor_id") or e.get("source_url") or "") for e in found]
+                    raw_ids = imported["ids"]
+                    selected = select_assets(assets, raw_ids)
                     content_ids_text = ", ".join(raw_ids)[:45000]
                 # RETRY requeues failed items; normal DOWNLOAD preserves completed items.
                 if str(item.get("Command", "")).strip().upper() == "RETRY":
@@ -500,20 +402,10 @@ def poll_google_inbox():
                         set_control_status("PAUSED" if live_control == "PAUSE" else "STOPPED", "Stopped between files; remaining work is preserved.")
                         update_inbox_row(item["row"], "PAUSED" if live_control == "PAUSE" else "STOPPED", "Stopped between files; remaining items remain queued.", content_ids_text, command="DOWNLOAD")
                         break
-                    update_asset_status(asset["id"], "In Progress", error=None)
                     download_status.info(f"Remote download {asset_index}/{len(batch)} · {display_name} · downloading")
-                    try:
-                        path = download_asset(asset, instagram_browser_cookies=False, instagram_cookies_file=None)
-                        if not path or not Path(path).is_file():
-                            raise RuntimeError("Downloader returned without a verifiable media file.")
-                        path, repaired_meta = repair_instagram_creator(asset, path)
-                        if repaired_meta:
-                            # Preserve enriched sidecar metadata in SQLite for future syncs.
-                            update_asset_identity(asset["id"], platform="Instagram", creator=repaired_meta["username"])
-                        update_asset_status(asset["id"], "Downloaded", file_path=path, error=None)
-                    except Exception as exc:
-                        update_asset_status(asset["id"], "Failed", error=str(exc)[:3000])
-                        download_status.warning(f"Remote download {asset_index}/{len(batch)} · {display_name} · failed: {str(exc)[:220]}")
+                    path, error = download_one(asset)
+                    if error is not None:
+                        download_status.warning(f"Remote download {asset_index}/{len(batch)} · {display_name} · failed: {str(error)[:220]}")
                     completed_in_batch += 1
                     download_progress.progress(completed_in_batch / len(batch),
                                                text=f"Processed {completed_in_batch}/{len(batch)} remote downloads")

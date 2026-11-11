@@ -38,7 +38,7 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 - [x] **9. Additive migration** — `inbox_tasks`, `task_events`, `requested_creator`, shortcode index, WAL · S — live DB migrated 2026-11-11, digest and statuses unchanged, backup `contentforge-pre-phase2-20261111-143359.db`
 - [x] **9b. Creator ownership + dedupe** — requested creator owns the asset, coauthors stay metadata, `/p/X/` and `/reel/X/` collapse · M — `creator_identity.py`, 11 tests, sheet gains a `Collaborators` column
 - [x] **10. Task store** — lease claim, complete, fail, park, event log · M — `task_store.py`, 15 tests including a threaded double-claim
-- [ ] **11. Extract acquisition core** — `core/acquisition.py`, no behaviour change · M
+- [x] **11. Extract acquisition core** — `core/acquisition.py`, no behaviour change · M — discovery, import, selection, download and creator repair moved out of `app.py`
 - [ ] **12. Sheet ⇄ task reconciliation** — assign IDs, match by ID, detect moved/duplicate rows · M
 
 **Checkpoint C** — all unit tests green · live DB migrated once with backup · UI unchanged
