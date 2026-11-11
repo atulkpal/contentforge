@@ -264,9 +264,10 @@ Both are data-shape bugs, not sheet bugs, so they are fixed in the catalogue rat
 | Profile scan | The scanned handle. |
 | Individual URL | The author resolved from the page or sidecar. |
 
-- Coauthors are metadata, never owners. They live in `metadata_json.coauthors`, appear in a read-only `Collaborators` column on `ALL CONTENT` and the creator tabs, and are searchable. They never get a tab, a dropdown entry, a folder, or an inbox row.
+- Coauthors are metadata, never owners. They live in `metadata_json.coauthors`, appear in a read-only `Collaborators` column on `ALL CONTENT` and the creator tabs, and are searchable. They never get a tab, a folder, or an inbox row.
+- The UI creator filter also matches coauthor names, so a collab is visible under both accounts there. That is a display-only join; the asset still has one owner and one row.
 - `repair_instagram_creator` may still correct `creator` and file placement for URL-originated assets. For scan-originated assets it must not change the owner and must not move media.
-- Creator tabs and the UI creator list both group by `COALESCE(requested_creator, creator)`.
+- Creator tabs group by `COALESCE(requested_creator, creator)`. The UI groups by the same value and additionally lists coauthors as secondary matches.
 
 ### 10.3 Schema (still additive, no row rewrite)
 
@@ -297,4 +298,13 @@ First scan wins. One row, one owner, no duplicate, deterministic because reconci
 
 - Existing creators, folders and tabs are not renamed or removed. The six single-asset names stay; some are genuine single-URL submissions and the tool cannot prove otherwise.
 - No sidecar is deleted, and no media file is moved as part of the migration.
-- A one-time "merge these into their owner" tool is possible later, but only as an explicit, previewed action with a count and a confirmation, never automatically.
+- No merge tool is built. A one-time "move these into their owner" action was considered and rejected: it would rewrite `creator`, move media, delete a tab and lose history, and it cannot be reversed if the guess is wrong.
+- The five known collab leftovers stay as they are. They are evidence of the old behaviour, not work in progress:
+
+| Creator now | Shortcode | Coauthor |
+|---|---|---|
+| `creator_b` | `ExamplePost5` | `creator_f` |
+| `creator_h` | `ExamplePost4` | `creator_f` |
+| `creator_a` | `ExamplePost3` | `creator_e` |
+| `creator_i` | `ExamplePost2` | `creator_e` |
+| `creator_j` | `ExamplePost1` | `creator_e` |

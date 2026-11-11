@@ -2,7 +2,7 @@
 
 Plan: `tasks/plan.md` · Created from the 2026-11-11 planning session · Task 1 complete
 
-Decisions locked: MIT licence · public repo `contentforge` · delete theme variants · zips moved outside the repo · WAL approved · `Task ID` in column I · spreadsheet ID externalised · worker via logon task + console · visible Chrome unchanged · test surfaces approved · conventional commits with a PR per phase.
+Decisions locked: MIT licence · public repo `contentforge` · delete theme variants · zips moved outside the repo · WAL approved · `Task ID` in column I · spreadsheet ID externalised · worker via logon task + console · visible Chrome unchanged · test surfaces approved · conventional commits with a PR per phase · requested creator owns an asset, coauthors are display-only · first scan wins · existing single-asset creators untouched.
 
 Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 
@@ -31,7 +31,7 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 - [x] **7. Task contract** — `docs/sheets-task-contract.md`, schema, status machine, leases, column layout · S
 - [x] **8. Fake Sheets + failing isolation tests** — reproduce F1, F2 and the scan-slot loss without network · M — 3 red tests, `--runxfail` proves them
 
-**Checkpoint B** — audit and contract written · red tests demonstrate the defects on demand · `Task ID` placement already approved · **awaiting user review before implementation**, including contract §10 (creator ownership and shortcode dedupe)
+**Checkpoint B** — audit and contract written · red tests demonstrate the defects on demand · `Task ID` placement approved · §10 creator rule decided 2026-11-11 · **implementation can start on the user's go**
 
 ## Phase 2 — Task engine
 

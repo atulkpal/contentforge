@@ -211,7 +211,8 @@ Also worth keeping: `INSERT OR IGNORE` on `source_url` is already idempotent, JS
 - [ ] Contract approved by the user
 - [x] Failing tests demonstrate F1 and F3 on demand
 - [ ] User confirms the `Task ID` column placement before any live sheet change
-- [ ] User confirms contract §10: requested creator owns the asset, coauthors stay metadata
+- [x] User confirms contract §10: requested creator owns the asset, coauthors stay metadata
+- [x] Decisions recorded 2026-11-11: first scan wins · UI shows coauthors as secondary matches · six single-asset creators left untouched, no merge tool
 
 ### Phase 2 — Task engine
 
@@ -233,8 +234,9 @@ Also worth keeping: `INSERT OR IGNORE` on `source_url` is already idempotent, JS
 - [ ] A collab post found on a requested profile is owned by that profile
 - [ ] `/p/X/` and `/reel/X/` collapse to one row
 - [ ] Coauthors never appear in `creator`
-- [ ] Creator tabs and the UI creator list group by `COALESCE(requested_creator, creator)`
+- [ ] Creator tabs group by owner only; the UI filter also matches coauthors as a display-only join
 - [ ] No existing row, folder or tab is renamed, moved or deleted
+- [ ] No merge tool is built
 **Verification:** `pytest tests/test_creator_ownership.py -q`; before/after `assets` count and creators list.
 **Dependencies:** Task 9
 **Files likely touched:** `database.py`, `app.py`, `sheets_sync.py`, `tests/test_creator_ownership.py`
