@@ -1,0 +1,502 @@
+"""Google Sheets catalogue sync for ContentForge.
+SQLite remains the local source of truth. This module only mirrors catalogue data.
+"""
+from __future__ import annotations
+import json, re, time
+from functools import wraps
+from datetime import datetime, timezone
+from pathlib import Path
+from collections import defaultdict
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+CLIENT_FILE = DATA / "google_oauth_client.json"
+TOKEN_FILE = DATA / "google_token.json"
+SPREADSHEET_ID = "YOUR_SPREADSHEET_ID"
+MASTER_TAB = "ALL CONTENT"
+INBOX_TAB = "INBOX"
+CONTROL_TAB = "CONTROL"
+SETTINGS_TAB = "SETTINGS"
+HELP_COL = "N"
+INBOX_HEADERS = ["Source URL", "Platform", "Command", "Status", "Result", "Content IDs", "Submitted At", "Updated At"]
+CONTROL_HEADERS = ["Setting", "Value", "Updated At"]
+SETTINGS_DEFAULTS = {"Batch Size": "10"}
+# Reuse the OAuth service and avoid repeated spreadsheet schema discovery.
+_SERVICE = None
+_SCHEMA_READY = False
+_READ_CACHE = {}
+
+
+def _is_quota_error(exc):
+    return "429" in str(exc) or "RATE_LIMIT_EXCEEDED" in str(exc) or "Quota exceeded" in str(exc)
+
+
+def _is_transient_transport_error(exc):
+    message = str(exc).lower()
+    names = ("ssl", "record_layer_failure", "connection reset", "connection aborted",
+             "remote end closed", "timed out", "timeout", "incomplete read",
+             "temporarily unavailable", "service unavailable", "502", "503", "504")
+    return any(token in message for token in names)
+
+
+def _execute_with_backoff(request, attempts=5):
+    for attempt in range(attempts):
+        try:
+            return request.execute()
+        except Exception as exc:
+            retryable = _is_quota_error(exc) or _is_transient_transport_error(exc)
+            if not retryable or attempt == attempts - 1:
+                raise
+            # Exponential backoff with a small cap; retries only transient
+            # transport/quota failures, not validation or permission errors.
+            time.sleep(min(2 ** attempt, 12))
+
+
+def _cached_values(range_name, ttl=5):
+    now = time.monotonic()
+    cached = _READ_CACHE.get(range_name)
+    if cached and now - cached[0] < ttl:
+        return cached[1]
+    service = _service()
+    result = _execute_with_backoff(service.spreadsheets().values().get(
+        spreadsheetId=SPREADSHEET_ID, range=range_name
+    ))
+    values = result.get("values", [])
+    _READ_CACHE[range_name] = (now, values)
+    return values
+
+
+def _invalidate_reads(*ranges):
+    if not ranges:
+        _READ_CACHE.clear()
+    else:
+        for key in ranges:
+            _READ_CACHE.pop(key, None)
+
+
+HEADERS = [
+    "Content ID", "Platform", "Creator", "Content Type", "Original URL",
+    "Title", "Description / Caption", "Published Date", "Duration (seconds)",
+    "Views", "Likes", "Dislikes", "Comments", "Hashtags", "Thumbnail URL",
+    "Download Status", "Local File Path", "Last Synced", "Sheet Action",
+    "Media Count", "Downloaded Assets"
+]
+
+
+def _json(value):
+    try: return json.loads(value) if value else {}
+    except Exception: return {}
+
+
+def _metadata(asset):
+    meta = _json(asset.get("metadata_json"))
+    path = Path(asset.get("file_path") or "")
+    candidates = []
+    if path.is_file():
+        candidates += [path.with_suffix(path.suffix + ".json"), path.with_suffix(".json")]
+    root = ROOT / "downloads" / (asset.get("platform") or "Unknown") / (asset.get("creator") or "Unknown Creator")
+    shortcode = str(meta.get("shortcode") or meta.get("post_shortcode") or asset.get("extractor_id") or "")
+    if root.exists() and shortcode:
+        candidates += list(root.glob(f"{shortcode}*.json"))
+        candidates += list(root.glob(f"*{shortcode}*.json"))
+    for p in candidates:
+        try:
+            side = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(side, dict): meta.update({k:v for k,v in side.items() if v not in (None, "", [], {})})
+            break
+        except Exception: pass
+    return meta
+
+
+def _content_id(asset, meta):
+    platform = str(asset.get("platform") or "").lower()
+    if "instagram" in platform:
+        value = meta.get("post_shortcode") or meta.get("sidecar_shortcode") or meta.get("shortcode") or asset.get("extractor_id")
+        if not value:
+            m = re.search(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", str(asset.get("source_url") or ""))
+            value = m.group(1) if m else None
+        if value: return str(value)
+    value = asset.get("extractor_id") or meta.get("id") or meta.get("display_id")
+    if value: return str(value)
+    # Stable fallback for records without a platform-native ID.
+    import hashlib
+    return "cf_" + hashlib.sha256(str(asset.get("source_url") or asset.get("id")).encode()).hexdigest()[:20]
+
+
+def _text(value):
+    if value is None: return ""
+    if isinstance(value, (dict, list, tuple)): return json.dumps(value, ensure_ascii=False)
+    return str(value)
+
+
+def _carousel_details(asset, meta):
+    """Return post-level media type/count and number of locally downloaded children."""
+    platform = str(asset.get("platform") or "").lower()
+    if "instagram" not in platform:
+        return ("Short" if meta.get("is_short") else "Video", 1, 1 if asset.get("file_path") else 0)
+    subcategory = str(meta.get("subcategory") or "").lower()
+    media_count = 1
+    try: media_count = max(1, int(meta.get("count") or meta.get("media_count") or 1))
+    except (TypeError, ValueError): pass
+    shortcode = str(meta.get("post_shortcode") or meta.get("sidecar_shortcode") or meta.get("shortcode") or asset.get("extractor_id") or "")
+    media_files = []
+    mixed = False
+    folder = Path(asset.get("file_path") or "").parent
+    if folder.is_dir() and shortcode:
+        for side_path in folder.glob("*.json"):
+            try:
+                side = json.loads(side_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            side_post = str(side.get("post_shortcode") or side.get("sidecar_shortcode") or side.get("shortcode") or "")
+            if side_post != shortcode:
+                continue
+            ext = str(side.get("extension") or side_path.name.rsplit(".", 2)[-2].split(".")[-1]).lower()
+            is_video = bool(side.get("video_url")) or ext in {"mp4", "mov", "webm", "m4v"}
+            media_files.append((side_path, is_video))
+        if media_files:
+            mixed = any(v for _, v in media_files) and any(not v for _, v in media_files)
+    downloaded = 0
+    for side_path, _ in media_files:
+        media_path = Path(str(side_path)[:-5]) if str(side_path).lower().endswith(".json") else side_path
+        if media_path.is_file(): downloaded += 1
+    source_url = str(asset.get("source_url") or "").lower()
+    # The canonical Instagram URL wins over gallery-dl's `count`: Reel sidecars
+    # can expose count/media_count values greater than one even though the post
+    # is a single video. Keep Sheets consistent with the Library classifier.
+    is_reel_url = bool(re.search(r"/reel/[^/?#]+", source_url))
+    if is_reel_url or subcategory in {"reel", "reels"}:
+        downloaded_reel = downloaded if media_files else (1 if asset.get("file_path") and Path(asset.get("file_path")).is_file() else 0)
+        return ("Reel", 1, downloaded_reel)
+    if media_count > 1:
+        return ("Mixed Carousel" if mixed else "Carousel", media_count, downloaded)
+    is_video = bool(meta.get("video_url")) or str(meta.get("extension") or "").lower() in {"mp4", "mov", "webm", "m4v"}
+    return ("Video" if is_video else "Image", 1, 1 if asset.get("file_path") else 0)
+
+
+def _row(asset):
+    meta = _metadata(asset)
+    tags = meta.get("tags") or meta.get("hashtags") or []
+    if isinstance(tags, str): tags = [tags]
+    content_type, media_count, downloaded_assets = _carousel_details(asset, meta)
+    published = meta.get("post_date") or meta.get("upload_date") or asset.get("upload_date")
+    if published and re.fullmatch(r"\d{8}", str(published)):
+        published = f"{str(published)[:4]}-{str(published)[4:6]}-{str(published)[6:8]}"
+    return [
+        _content_id(asset, meta), asset.get("platform") or "Unknown", asset.get("creator") or "Unknown Creator",
+        content_type, asset.get("source_url") or "", asset.get("title") or "Untitled",
+        meta.get("description") or asset.get("description") or "", published or "",
+        asset.get("duration") or meta.get("duration") or meta.get("audio_duration") or "",
+        asset.get("view_count") or meta.get("view_count") or "", meta.get("likes") or meta.get("like_count") or "",
+        meta.get("dislikes") or "", meta.get("comment_count") or meta.get("comments") or "",
+        ", ".join(str(x).lstrip("#") for x in tags) if isinstance(tags, (list, tuple)) else _text(tags),
+        asset.get("thumbnail") or meta.get("display_url") or meta.get("thumbnail") or "", asset.get("status") or "Queued",
+        asset.get("file_path") or "", datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"), "",
+        media_count, downloaded_assets
+    ]
+
+
+def _service():
+    global _SERVICE
+    if _SERVICE is not None:
+        return _SERVICE
+    try:
+        from google.oauth2.credentials import Credentials
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        from google.auth.transport.requests import Request
+        from googleapiclient.discovery import build
+    except ImportError as exc:
+        raise RuntimeError("Google Sheets packages are missing. Run: pip install -r requirements.txt") from exc
+    DATA.mkdir(parents=True, exist_ok=True)
+    if not CLIENT_FILE.exists():
+        raise RuntimeError(f"OAuth client JSON not found. Place the downloaded file at: {CLIENT_FILE}")
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+    creds = None
+    if TOKEN_FILE.exists():
+        try: creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), scopes)
+        except Exception: creds = None
+    if creds and creds.expired and creds.refresh_token:
+        creds.refresh(Request())
+    if not creds or not creds.valid:
+        flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_FILE), scopes)
+        creds = flow.run_local_server(host="localhost", port=0, open_browser=True, prompt="consent")
+        TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
+        try: TOKEN_FILE.chmod(0o600)
+        except OSError: pass
+    _SERVICE = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    return _SERVICE
+
+
+def _sheet_map(service):
+    result = service.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
+    return {s["properties"]["title"]: s["properties"]["sheetId"] for s in result.get("sheets", [])}
+
+
+def _safe_title(value):
+    value = re.sub(r"[\[\]:*?/\\]", "-", str(value or "Unknown Creator")).strip(" '")
+    return (value or "Unknown Creator")[:90]
+
+
+def _ensure_tab(service, tabs, title):
+    if title in tabs: return tabs[title]
+    body = {"requests": [{"addSheet": {"properties": {"title": title}}}]}
+    response = service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body=body).execute()
+    sid = response["replies"][0]["addSheet"]["properties"]["sheetId"]
+    tabs[title] = sid
+    service.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:U1",
+        valueInputOption="RAW", body={"values": [HEADERS]}
+    ).execute()
+    return sid
+
+
+def _sync_tab(service, title, rows):
+    # ContentForge-owned rows are upserted by Content ID; stale IDs are removed after local deletion.
+    got = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:U").execute()
+    existing = got.get("values", [])
+    if not existing:
+        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:U1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
+        existing = [HEADERS]
+    elif existing[0][:len(HEADERS)] != HEADERS:
+        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:U1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
+    id_to_row = {}
+    for idx, row in enumerate(existing[1:], start=2):
+        if row and row[0]: id_to_row[str(row[0])] = idx
+    updates, appends = [], []
+    for row in rows:
+        row_id = str(row[0])
+        if row_id in id_to_row:
+            old_row = existing[id_to_row[row_id]-1]
+            if len(old_row) > 18 and not row[18]:
+                row[18] = old_row[18]
+            updates.append({"range": f"'{title}'!A{id_to_row[row_id]}:U{id_to_row[row_id]}", "values": [row]})
+        else:
+            appends.append(row)
+    if updates:
+        service.spreadsheets().values().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"valueInputOption": "RAW", "data": updates}).execute()
+    if appends:
+        service.spreadsheets().values().append(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:U", valueInputOption="RAW", insertDataOption="INSERT_ROWS", body={"values": appends}).execute()
+    # Remove rows whose Content IDs no longer exist locally. Delete bottom-up to preserve row indexes.
+    local_ids = {str(row[0]) for row in rows}
+    stale_rows = [idx for cid, idx in id_to_row.items() if cid not in local_ids]
+    if stale_rows:
+        sid = _sheet_map(service).get(title)
+        requests = [{"deleteDimension": {"range": {"sheetId": sid, "dimension": "ROWS", "startIndex": idx-1, "endIndex": idx}}} for idx in sorted(stale_rows, reverse=True)]
+        service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": requests}).execute()
+    return len(updates), len(appends)
+
+
+def _ensure_values_tab(service, title, headers, defaults=None):
+    tabs = _sheet_map(service)
+    _ensure_tab(service, tabs, title)
+    got = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:Z200").execute().get("values", [])
+    if title == INBOX_TAB:
+        # Migrate the original six-column layout without losing submitted URLs or IDs.
+        if got and got[0][:6] == ["Source URL", "Platform", "Status", "Result", "Content IDs", "Submitted At"]:
+            migrated = [INBOX_HEADERS]
+            for old in got[1:]:
+                old = old + [""] * (6-len(old))
+                old_status = str(old[2]).strip().upper()
+                command = "DISCOVER" if old_status in {"READY", "DISCOVER"} else (old_status if old_status in {"DOWNLOAD", "CANCEL", "RETRY"} else "")
+                status = "NEW" if command == "DISCOVER" else ("IMPORTED" if old_status == "IMPORTED" else old_status)
+                migrated.append([old[0], old[1], command, status, old[3], old[4], old[5], ""])
+            service.spreadsheets().values().clear(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:Z", body={}).execute()
+            service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1", valueInputOption="RAW", body={"values": migrated}).execute()
+            got = migrated
+        elif not got or got[0][:len(headers)] != headers:
+            service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1", valueInputOption="RAW", body={"values": [headers]}).execute()
+    elif not got or got[0][:len(headers)] != headers:
+        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1", valueInputOption="RAW", body={"values": [headers]}).execute()
+        got = [headers]
+    if defaults and len(got) <= 1:
+        rows = [[k, v, ""] for k, v in defaults.items()]
+        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A2", valueInputOption="RAW", body={"values": rows}).execute()
+    return service
+
+
+def ensure_inbox(service=None):
+    """Keep acquisition inbox in A:H and compact remote controls on the same sheet."""
+    global _SCHEMA_READY
+    service = service or _service()
+    if not _SCHEMA_READY:
+        _ensure_values_tab(service, INBOX_TAB, INBOX_HEADERS)
+        _ensure_remote_panels(service)
+        _SCHEMA_READY = True
+        _invalidate_reads()
+    return service
+
+
+def _ensure_remote_panels(service):
+    # J:M holds two compact panels; I is intentionally blank as a visual gutter.
+    values = [
+        ["", "", "", "", "", "", "", "", "", "CONTENTFORGE SETTINGS", "", "", ""],
+        ["", "", "", "", "", "", "", "", "", "Batch Size", "10", "", ""],
+        ["", "", "", "", "", "", "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", "", "", "CONTENTFORGE CONTROL", "", "", ""],
+        ["", "", "", "", "", "", "", "", "", "Global Command", "RUN", "", ""],
+        ["", "", "", "", "", "", "", "", "", "Worker Status", "IDLE", "", ""],
+        ["", "", "", "", "", "", "", "", "", "Last Message", "", "", ""],
+        ["", "", "", "", "", "", "", "", "", "Last Poll", "", "", ""],
+    ]
+    existing = _cached_values(f"'{INBOX_TAB}'!J1:M8", ttl=0) if _SERVICE else []
+    # Preserve user selections and values when panel already exists.
+    if existing and any(any(c for c in row) for row in existing):
+        current = [row + [""] * (4-len(row)) for row in existing]
+        if len(current) < 8: current += [[""]*4 for _ in range(8-len(current))]
+        if not current[0][0]: current[0][0] = "CONTENTFORGE SETTINGS"
+        if not current[1][0]: current[1][0] = "Batch Size"
+        if not current[1][1]: current[1][1] = "10"
+        if not current[3][0]: current[3][0] = "CONTENTFORGE CONTROL"
+        if not current[4][0]: current[4][0] = "Global Command"
+        if not current[4][1]: current[4][1] = "RUN"
+        if not current[5][0]: current[5][0] = "Worker Status"
+        if not current[5][1]: current[5][1] = "IDLE"
+        values = current
+    else:
+        values = [row[9:13] for row in values]
+    service.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!J1:M8",
+        valueInputOption="USER_ENTERED", body={"values": values}
+    ).execute()
+    # Help panel starts at N1, outside the fixed A:H inbox.
+    help_rows = [
+        ["CONTENTFORGE HELP"],
+        ["1. Paste a YouTube URL, Instagram Reel URL or Instagram profile URL in column A."],
+        ["2. Choose DISCOVER in column C. Profile URLs are collected by the local Chrome worker."],
+        ["3. When discovery finishes, choose DOWNLOAD in column C to download on this PC."],
+        ["4. CANCEL stops pending items for that source; RETRY requeues failed items."],
+        ["Global Command: RUN permits work; PAUSE waits safely; STOP halts between files."],
+        ["Batch Size controls the maximum number downloaded per pass (1–50)."],
+        ["The PC and ContentForge must remain running. Instagram access must remain authorised."],
+        ["Existing Chrome extension collection remains available as a manual fallback."],
+    ]
+    service.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!N1",
+        valueInputOption="RAW", body={"values": help_rows}
+    ).execute()
+    # Dropdown validation and visual layout.
+    sid = _sheet_map(service).get(INBOX_TAB)
+    if sid is not None:
+        requests = [
+            {"setDataValidation":{"range":{"sheetId":sid,"startRowIndex":1,"endRowIndex":1000,"startColumnIndex":2,"endColumnIndex":3},
+             "rule":{"condition":{"type":"ONE_OF_LIST","values":[{"userEnteredValue":v} for v in ["DISCOVER","DOWNLOAD","CANCEL","RETRY"]]},"strict":True,"showCustomUi":True}}},
+            {"setDataValidation":{"range":{"sheetId":sid,"startRowIndex":1,"endRowIndex":2,"startColumnIndex":10,"endColumnIndex":11},
+             "rule":{"condition":{"type":"ONE_OF_LIST","values":[{"userEnteredValue":str(v)} for v in [5,10,15,20,25,50]]},"strict":True,"showCustomUi":True}}},
+            {"setDataValidation":{"range":{"sheetId":sid,"startRowIndex":4,"endRowIndex":5,"startColumnIndex":10,"endColumnIndex":11},
+             "rule":{"condition":{"type":"ONE_OF_LIST","values":[{"userEnteredValue":v} for v in ["RUN","PAUSE","STOP"]]},"strict":True,"showCustomUi":True}}},
+            {"repeatCell":{"range":{"sheetId":sid,"startRowIndex":0,"endRowIndex":1,"startColumnIndex":9,"endColumnIndex":13},"cell":{"userEnteredFormat":{"backgroundColor":{"red":0.12,"green":0.18,"blue":0.35},"textFormat":{"foregroundColor":{"red":1,"green":1,"blue":1},"bold":True}}},"fields":"userEnteredFormat"}},
+            {"repeatCell":{"range":{"sheetId":sid,"startRowIndex":3,"endRowIndex":4,"startColumnIndex":9,"endColumnIndex":13},"cell":{"userEnteredFormat":{"backgroundColor":{"red":0.12,"green":0.18,"blue":0.35},"textFormat":{"foregroundColor":{"red":1,"green":1,"blue":1},"bold":True}}},"fields":"userEnteredFormat"}},
+            {"updateDimensionProperties":{"range":{"sheetId":sid,"dimension":"COLUMNS","startIndex":8,"endIndex":9},"properties":{"pixelSize":28},"fields":"pixelSize"}},
+            {"updateDimensionProperties":{"range":{"sheetId":sid,"dimension":"COLUMNS","startIndex":13,"endIndex":14},"properties":{"pixelSize":440},"fields":"pixelSize"}},
+        ]
+        service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID,body={"requests":requests}).execute()
+    # Retire legacy dedicated tabs after migrating their values into the side panels.
+    tab_map = _sheet_map(service)
+    legacy_delete = [{"deleteSheet":{"sheetId":tab_map[name]}} for name in (CONTROL_TAB, SETTINGS_TAB) if name in tab_map]
+    if legacy_delete:
+        service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID,body={"requests":legacy_delete}).execute()
+
+
+def get_inbox_rows():
+    service = ensure_inbox()
+    values = _cached_values(f"'{INBOX_TAB}'!A:H")
+    return [{"row": i, **{INBOX_HEADERS[j]: (r[j] if j < len(r) else "") for j in range(len(INBOX_HEADERS))}} for i, r in enumerate(values[1:], start=2)]
+
+
+def update_inbox_row(row_number, status, result="", content_ids="", command=None):
+    service = ensure_inbox()
+    current = _cached_values(f"'{INBOX_TAB}'!G{row_number}")
+    submitted_at = current[0][0] if current and current[0] else datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    updated_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    if command is not None:
+        values = [[command, status, result, content_ids, submitted_at, updated_at]]
+        target = f"'{INBOX_TAB}'!C{row_number}:H{row_number}"
+    else:
+        values = [[status, result, content_ids, submitted_at, updated_at]]
+        target = f"'{INBOX_TAB}'!D{row_number}:H{row_number}"
+    _execute_with_backoff(service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=target, valueInputOption="RAW", body={"values": values}))
+    _invalidate_reads(f"'{INBOX_TAB}'!A:H", f"'{INBOX_TAB}'!G{row_number}")
+
+
+def get_control():
+    ensure_inbox()
+    values = _cached_values(f"'{INBOX_TAB}'!J5:K8")
+    result = {}
+    for row in values:
+        if len(row) > 1 and row[0]: result[str(row[0])] = row[1]
+    return result
+
+
+def set_control_status(status, message=""):
+    service = ensure_inbox()
+    stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    for cell, value in (("K6", status), ("K7", message), ("K8", stamp)):
+        _execute_with_backoff(service.spreadsheets().values().update(
+            spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!{cell}",
+            valueInputOption="RAW", body={"values":[[value]]}))
+    _invalidate_reads(f"'{INBOX_TAB}'!J5:K8")
+
+
+def get_settings():
+    ensure_inbox()
+    values = _cached_values(f"'{INBOX_TAB}'!J1:K2")
+    batch = 10
+    if len(values)>1 and len(values[1])>1:
+        try: batch = int(values[1][1])
+        except (TypeError,ValueError): batch = 10
+    if batch not in {5,10,15,20,25,50}: batch=10
+    return {"batch_size":batch,"poll_interval":30,"max_concurrent":1}
+
+
+def get_delete_requests():
+    service = _service()
+    values = _cached_values(f"'{MASTER_TAB}'!A:S", ttl=5)
+    requests = []
+    for i, row in enumerate(values[1:], start=2):
+        if len(row) > 18 and str(row[18]).strip().upper() == "DELETE REQUESTED":
+            requests.append({"row": i, "content_id": row[0], "title": row[5] if len(row)>5 else "Untitled", "creator": row[2] if len(row)>2 else "", "url": row[4] if len(row)>4 else ""})
+    return requests
+
+
+def mark_delete_request(row_number, status="DELETE CANCELLED"):
+    service = _service()
+    _execute_with_backoff(service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{MASTER_TAB}'!S{row_number}", valueInputOption="RAW", body={"values": [[status]]}))
+    _invalidate_reads(f"'{MASTER_TAB}'!A:S")
+
+
+def sync_catalogue(assets):
+    """Sync all local catalogue records to ALL CONTENT and creator tabs."""
+    service = _service()
+    tabs = _sheet_map(service)
+    if MASTER_TAB not in tabs and "Sheet1" in tabs:
+        first_values = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range="'Sheet1'!A:Z").execute().get("values", [])
+        if not first_values:
+            sid = tabs.pop("Sheet1")
+            service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": [{"updateSheetProperties": {"properties": {"sheetId": sid, "title": MASTER_TAB}, "fields": "title"}}]}).execute()
+            tabs[MASTER_TAB] = sid
+    _ensure_tab(service, tabs, MASTER_TAB)
+    ensure_inbox(service)
+    rows_by_creator = defaultdict(list); all_rows = []
+    for asset in assets:
+        row = _row(asset); all_rows.append(row)
+        rows_by_creator[(_safe_title(row[2]), row[1])].append(row)
+    master_result = _sync_tab(service, MASTER_TAB, all_rows)
+    creator_result = {"updated": 0, "added": 0, "tabs": 0}
+    title_counts = defaultdict(int)
+    for creator, platform in rows_by_creator: title_counts[creator.casefold()] += 1
+    active_creator_tabs = set()
+    for (creator, platform), rows in rows_by_creator.items():
+        title = creator if title_counts[creator.casefold()] == 1 else _safe_title(f"{creator} ({platform})")
+        active_creator_tabs.add(title); _ensure_tab(service, tabs, title)
+        updated, added = _sync_tab(service, title, rows)
+        creator_result["updated"] += updated; creator_result["added"] += added; creator_result["tabs"] += 1
+    # Remove obsolete creator tabs while protecting all system tabs.
+    protected = {MASTER_TAB, INBOX_TAB, CONTROL_TAB, SETTINGS_TAB, "Sheet1"}
+    stale_creator_tabs = [title for title in list(tabs)
+                          if title not in protected and title not in active_creator_tabs]
+    if stale_creator_tabs:
+        requests = [{"deleteSheet": {"sheetId": tabs[title]}} for title in stale_creator_tabs]
+        service.spreadsheets().batchUpdate(
+            spreadsheetId=SPREADSHEET_ID, body={"requests": requests}
+        ).execute()
+    return {"master_updated": master_result[0], "master_added": master_result[1], **{f"creator_{k}":v for k,v in creator_result.items()}, "total": len(all_rows)}

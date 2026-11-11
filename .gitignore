@@ -1,0 +1,38 @@
+# ---- local data, secrets and media (never published) ----
+data/
+downloads/
+logs/
+backups/
+
+# ---- virtual environments ----
+.venv/
+venv/
+env/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# ---- editors and OS ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- archives and local snapshots ----
+*.zip
+*.7z
+*.rar
+
+# ---- local configuration and environment ----
+.env
+.env.*
+.streamlit/secrets.toml
+config.local.json

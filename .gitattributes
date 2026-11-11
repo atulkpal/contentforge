@@ -1,0 +1,17 @@
+# Normalise text files in the repository; keep Windows launchers as CRLF.
+* text=auto
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.mp4 binary
+*.webm binary
+*.mov binary
+*.m4v binary
+*.zip binary

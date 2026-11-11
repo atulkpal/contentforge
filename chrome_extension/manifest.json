@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "ContentForge Instagram Collector",
+  "version": "2.0.0",
+  "description": "Collect Instagram profile media links automatically for the local ContentForge acquisition engine; manual collection remains available.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "cookies",
+    "tabs",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://www.instagram.com/*",
+    "https://*.instagram.com/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.instagram.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Send this Instagram page to ContentForge"
+  }
+}

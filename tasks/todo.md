@@ -1,0 +1,78 @@
+# ContentForge — working task list
+
+Plan: `tasks/plan.md` · Created from the 2026-11-11 planning session · Task 1 complete
+
+Decisions locked: MIT licence · public repo `contentforge` · delete theme variants · zips moved outside the repo · WAL approved · `Task ID` in column I · spreadsheet ID externalised · worker via logon task + console · visible Chrome unchanged · test surfaces approved · conventional commits with a PR per phase.
+
+Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
+
+## Ground rules for every task
+
+- [ ] No deletions from `downloads/`; existing `assets` rows are never removed or rewritten by tooling
+- [ ] Schema changes are additive only (`CREATE ... IF NOT EXISTS`, `ALTER TABLE ADD COLUMN`)
+- [ ] Verified DB backup exists before any live migration
+- [ ] One app entrypoint (`app.py`), one look, one README
+- [ ] Nothing secret, no media, no DB, no zips in Git
+- [ ] Tests pass, compile passes, human approves before the next phase
+
+## Phase 0 — Safety net and repository
+
+- [x] **1. Verified backup and baseline** — DB copy + `integrity_check`, record 743/572/171/0 and `downloads/` size · XS — done 2026-11-11, see `docs/baseline.md`
+- [ ] **2. Git init** — `.gitignore`, `.gitattributes`, `.editorconfig`, source-only baseline commit, repo < 5 MB · S
+- [ ] **3. Delete variants** — `app_dark.py`, `app_butalism.py`, `app_Stich_interface.py`, 12 superseded READMEs (history keeps them) · S
+- [ ] **4. Repo scaffolding** — new `README.md`, `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/architecture.md` · M
+- [ ] **5. Pin deps + CI** — exact versions, `requirements-dev.txt`, `pyproject.toml`, Windows/Py3.14 Actions workflow · S
+
+**Checkpoint A** — clean clone installs and runs · CI green · user approves the deletion commit
+
+## Phase 1 — Audit and contract
+
+- [ ] **6. Remote-workflow audit** — `docs/sheets-audit.md`, findings F1–F10 with file:line evidence · S
+- [ ] **7. Task contract** — `docs/sheets-task-contract.md`, schema, status machine, leases, column layout · S
+- [ ] **8. Fake Sheets + failing isolation tests** — reproduce F1 and F3 without network · M
+
+**Checkpoint B** — audit accepted · contract approved · tests fail for the right reasons
+
+## Phase 2 — Task engine
+
+- [ ] **9. Additive migration** — `inbox_tasks`, `task_events`, indexes, WAL · S
+- [ ] **10. Task store** — lease claim, complete, fail, park, event log · M
+- [ ] **11. Extract acquisition core** — `core/acquisition.py`, no behaviour change · M
+- [ ] **12. Sheet ⇄ task reconciliation** — assign IDs, match by ID, detect moved/duplicate rows · M
+
+**Checkpoint C** — all unit tests green · live DB migrated once with backup · UI unchanged
+
+## Phase 3 — Detached worker
+
+- [ ] **13. Worker process** — single-instance lock, heartbeat, `--dry-run`, rotating log · M
+- [ ] **14. Individual-URL DISCOVER + DOWNLOAD through worker** — works with UI closed · M
+- [ ] **15. Per-request scan files** — `scan_requests/<task_id>`, `scan_results/<task_id>` · M
+- [ ] **16. Heartbeat status + error attribution** — `STALLED`, resume, correct row gets the error · S
+- [ ] **17. Launchers** — worker + UI batch file, logon Scheduled Task, uninstall notes · S
+
+**Checkpoint D** — phone-issued DISCOVER + DOWNLOAD completes with UI closed · restart resumes · one instance only
+
+## Phase 4 — Front end
+
+- [ ] **18. UI enqueues tasks** — no `download_asset` left in `app.py` · M
+- [ ] **19. Operations panel** — worker state, queue, current task, last error, restart; remove polling fragment; fix batch-size card · M
+- [ ] **20. Library read path** — one query, existing caches, timed on 743 rows · S
+
+**Checkpoint E** — five pages work with worker up and down · zero Sheets calls from the UI
+
+## Phase 5 — Row isolation, live
+
+- [ ] **21. `Task ID` column + panel shift** — `I` data, `J` spacer, `K:N` panels, `O` help, idempotent migration · M
+- [ ] **22. ID-matched writes** — remove every row-number status write · M
+- [ ] **23. Three-row interference test** — DISCOVER / DOWNLOAD / bad DISCOVER, then reordered · S
+
+**Checkpoint F** — user reproduces from phone · F1–F4 resolved with evidence · no data lost
+
+## Phase 6 — Public release
+
+- [ ] **24. First-run config** — `data/config.json`, Settings field, no hardcoded spreadsheet ID · M
+- [ ] **25. Onboarding docs** — Google Cloud, OAuth, sheet setup, extension, Chrome profile, troubleshooting · M
+- [ ] **26. Security pass** — bridge token, cookie permissions, log redaction, full-history secret scan · M
+- [ ] **27. Publish** — GitHub repo, `v2.1.0` tag, release notes with backup warning · S
+
+**Checkpoint G** — fresh clone works per README · no secrets in history · user approves going public
