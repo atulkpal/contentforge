@@ -24,6 +24,7 @@ from database import (
 from discovery import discover_url, DiscoveryError
 from downloader import download_asset
 from creator_identity import owner_of, coauthor_names
+from core.library import format_options, instagram_card_summary, media_format
 from core.acquisition import (
     discover_source, import_items, select_assets, download_one,
     reconcile_downloaded_creators,
@@ -168,24 +169,6 @@ def local_thumbnail(asset, meta):
         if Path(item_string).is_file():
             return item_string
     return meta.get("display_url") or asset.get("thumbnail")
-
-
-def instagram_card_summary(asset, meta):
-    """Cheap card label; detailed child-media inspection is deferred until opened."""
-    source = str(asset.get("source_url") or meta.get("post_url") or "").lower()
-    path = Path(asset.get("file_path") or "")
-    is_reel = bool(re.search(r"/reel/[^/?#]+", source))
-    try:
-        expected = max(1, int(meta.get("count") or 1))
-    except (TypeError, ValueError):
-        expected = 1
-    if is_reel:
-        return "Reel", 1
-    if expected > 1 or bool(re.search(r"/p/[^/?#]+", source)) and expected > 1:
-        return "Carousel", expected
-    if path.suffix.lower() in {".mp4", ".mov", ".webm", ".m4v"} or meta.get("video_url"):
-        return "Video", 1
-    return "Image", 1
 
 
 def instagram_media_bundle(asset):
@@ -700,7 +683,7 @@ elif page == "Library":
         metas = {asset["id"]: metadata_for(asset) for asset in assets}
         owner_names = {owner_of(asset) for asset in assets}
         collaborator_names = {name for meta in metas.values() for name in coauthor_names(meta)}
-        f1, f2, f3, f4 = st.columns([2, 1, 1, 1])
+        f1, f2, f3, f4, f5 = st.columns([2, 1, 1, 1, 1])
         with f1:
             query = st.text_input("SEARCH THE ARCHIVE", placeholder="Creator, caption, hashtag, shortcode…")
         with f2:
@@ -710,6 +693,11 @@ elif page == "Library":
         with f4:
             creator_options = ["All"] + sorted(owner_names | collaborator_names)
             creator = st.selectbox("CREATOR", creator_options)
+        with f5:
+            media_kind_filter = st.selectbox(
+                "FORMAT", format_options(assets, metas), key="library_format",
+                help="Reel, Carousel, Image, Video, Short… the same label each card shows.",
+            )
 
         filtered = []
         q = query.casefold().strip()
@@ -731,6 +719,8 @@ elif page == "Library":
             if status != "All" and asset.get("status") != status:
                 continue
             if creator != "All" and creator != owner_of(asset) and creator not in coauthors:
+                continue
+            if media_kind_filter != "All" and media_format(asset, meta) != media_kind_filter:
                 continue
             filtered.append((asset, meta))
 
@@ -763,11 +753,11 @@ elif page == "Library":
                         title = clean_text(meta.get("description") or asset.get("title") or "Untitled", 95)
                         status_value = asset.get("status") or "Queued"
                         status_class = "pill-ok" if status_value == "Downloaded" else ("pill-bad" if status_value == "Failed" else "pill-warn")
+                        media_kind = media_format(asset, meta)
                         if str(asset.get("platform") or "").lower() == "instagram":
-                            media_kind, expected_count = instagram_card_summary(asset, meta)
+                            _, expected_count = instagram_card_summary(asset, meta)
                             count_label = f"{expected_count} expected item(s)" if expected_count > 1 else "1 media item"
                         else:
-                            media_kind = "Video" if Path(asset.get("file_path") or "").suffix.lower() in {".mp4", ".mov", ".webm", ".m4v"} else "Media"
                             count_label = "Open details for local file"
                         st.markdown(
                             f'<div class="asset-title">{title}</div>'
