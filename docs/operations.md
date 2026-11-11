@@ -20,6 +20,23 @@ python worker.py --poll 30        # seconds between passes (default 15)
 python worker.py --log-level DEBUG
 ```
 
+### What the worker runs
+
+Each pass claims at most one task and runs it to a stopping point:
+
+| Command | Behaviour |
+|---|---|
+| `DISCOVER` (one post or video URL) | Discovers links, imports new catalogue rows, writes `IMPORTED` and the new `Content IDs` |
+| `DISCOVER` (Instagram profile URL) | Deferred until the browser scan path lands; the row stays `QUEUED` |
+| `DOWNLOAD` | Downloads one batch of queued items, then releases the task for the next pass and shows `DOWNLOADING` with the remaining count |
+| `RETRY` | Requeues only this task's failed items, then downloads them |
+| `CANCEL` | Checked between files; finished files stay, remaining items stay `Queued` |
+
+`PAUSE` and `STOP` in the control panel are also honoured between files: the
+task returns to the queue and the row shows `PAUSED` or `STOPPED`. Nothing is
+cancelled in the middle of a file, and a failed Sheet write never discards a
+finished download.
+
 ### One instance
 
 On start the worker creates `data/worker.lock` with its PID. A second launch

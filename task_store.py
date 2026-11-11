@@ -78,31 +78,58 @@ def enqueue(task_id) -> bool:
         return cur.rowcount == 1
 
 
-def claim(worker_id, ttl=DEFAULT_TTL):
+def claim(worker_id, ttl=DEFAULT_TTL, exclude=None):
     """Atomically claim the oldest queued task. Returns the task dict or None.
 
     One statement, so a second worker sees either no row or a row that is
-    already RUNNING. ``attempt`` increases with every claim.
+    already RUNNING. ``attempt`` increases with every claim. ``exclude`` lets a
+    worker skip work it currently cannot run (for example a profile scan that is
+    waiting for the browser) without touching its status.
     """
     now = time.time()
     expires = now + float(ttl)
+    excluded = tuple(str(value) for value in (exclude or ()) if value)
+    clause = ""
+    if excluded:
+        clause = f" AND task_id NOT IN ({', '.join('?' for _ in excluded)})"
     with _tx() as conn:
-        row = conn.execute("""
+        row = conn.execute(f"""
             UPDATE inbox_tasks
                SET status='RUNNING', lease_id=?, lease_expires=?,
                    attempt=attempt+1, updated_at=CURRENT_TIMESTAMP
              WHERE task_id = (
                    SELECT task_id FROM inbox_tasks
                     WHERE status='QUEUED'
-                      AND (lease_expires IS NULL OR lease_expires < ?)
+                      AND (lease_expires IS NULL OR lease_expires < ?){clause}
                     ORDER BY created_at, rowid
                     LIMIT 1
              )
             RETURNING *
-        """, (worker_id, expires, now)).fetchone()
+        """, (worker_id, expires, now, *excluded)).fetchone()
         if row:
             _event(conn, row["task_id"], "RUNNING", f"lease={worker_id} attempt={row['attempt']}")
         return dict(row) if row else None
+
+
+def release(task_id, lease_id, *, reason="released", event="PAUSED") -> bool:
+    """Give a running task back to the queue without counting an attempt.
+
+    Used for a cooperative PAUSE/STOP between files and for a finished batch
+    that still has work left. The lease is cleared, so the worker cannot write
+    a result after releasing, and the attempt counter is rolled back because
+    nothing failed.
+    """
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET status='QUEUED', lease_id=NULL, lease_expires=NULL,
+                   attempt=CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END,
+                   updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND lease_id=? AND status='RUNNING'
+        """, (task_id, lease_id))
+        if cur.rowcount:
+            _event(conn, task_id, event, reason)
+        return cur.rowcount == 1
 
 
 def renew_lease(task_id, lease_id, ttl=DEFAULT_TTL) -> bool:

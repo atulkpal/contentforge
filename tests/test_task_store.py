@@ -82,6 +82,38 @@ def test_live_lease_is_not_reclaimable(store):
     assert store.get_task(first["task_id"])["status"] == "RUNNING"
 
 
+def test_claim_can_skip_work_this_worker_cannot_run(store):
+    queued(store, "browser", "https://www.instagram.com/someone/", "DISCOVER")
+    queued(store, "single", "https://example.com/a", "DISCOVER")
+
+    task = store.claim("worker-1", exclude=["browser"])
+
+    assert task["task_id"] == "single"
+    assert store.get_task("browser")["status"] == "QUEUED", "a skipped task is untouched"
+
+
+def test_release_returns_the_task_without_counting_an_attempt(store):
+    queued(store)
+    task = store.claim("worker-1")
+    assert task["attempt"] == 1
+
+    assert store.release("t1", "worker-1", reason="paused", event="PAUSED") is True
+
+    reopened = store.get_task("t1")
+    assert reopened["status"] == "QUEUED"
+    assert reopened["attempt"] == 0
+    assert reopened["lease_id"] is None
+    assert store.complete("t1", "worker-1") is False, "a released lease cannot write a result"
+    assert store.events("t1")[-1]["event"] == "PAUSED"
+
+
+def test_release_refuses_a_lease_it_does_not_hold(store):
+    queued(store)
+    store.claim("worker-1")
+    assert store.release("t1", "worker-2", reason="nope") is False
+    assert store.get_task("t1")["status"] == "RUNNING"
+
+
 def test_expired_lease_is_requeued(store):
     queued(store)
     first = store.claim("worker-1", ttl=60)

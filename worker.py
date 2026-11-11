@@ -5,9 +5,7 @@ longer stops remote work. The worker takes an exclusive lock, writes a
 heartbeat every ten seconds, and keeps a rotating log.
 
 ``--dry-run`` reads the sheet and reports what it would do, writing nothing to
-the Sheet and nothing to the queue. Command execution is added in Task 14; this
-module is deliberately safe to launch before then: it will reconcile and report,
-never claim work it cannot finish.
+the Sheet and nothing to the queue.
 """
 from __future__ import annotations
 
@@ -23,9 +21,12 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import instagram
 import sheet_tasks
 import sheets_sync
 import task_store
+from core import acquisition
+from database import get_assets, update_asset_status
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -166,10 +167,11 @@ def configure_logging(log_path=LOG_FILE, level="INFO", console=True):
 
 
 class Worker:
-    """Poll, reconcile and (from Task 14) execute one task at a time."""
+    """Poll, reconcile and execute one task at a time."""
 
     def __init__(self, *, poll_interval=DEFAULT_POLL, dry_run=False, remote_enabled=None,
-                 lock_path=LOCK_FILE, heartbeat_path=HEARTBEAT_FILE, logger=None):
+                 lock_path=LOCK_FILE, heartbeat_path=HEARTBEAT_FILE, logger=None,
+                 batch_size=None, catalogue_sync=None):
         self.poll_interval = float(poll_interval)
         self.dry_run = bool(dry_run)
         self.remote_enabled = (
@@ -187,6 +189,8 @@ class Worker:
         self.current_task = None
         self.last_error = None
         self.last_summary = {}
+        self.batch_size = int(batch_size) if batch_size else None
+        self.catalogue_sync = catalogue_sync
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -256,8 +260,42 @@ class Worker:
 
     # -- one pass -----------------------------------------------------------
 
+    def control(self) -> str:
+        """The sheet's global RUN/PAUSE/STOP, defaulting to RUN.
+
+        A local task must still run when Google is not configured, and a
+        transient read failure must not wedge the queue.
+        """
+        if not self.remote_enabled:
+            return "RUN"
+        try:
+            value = str(sheets_sync.get_control().get("Global Command", "RUN")).strip().upper()
+        except Exception:
+            self.log.exception("could not read the global control")
+            return "RUN"
+        return value if value in {"RUN", "PAUSE", "STOP"} else "RUN"
+
+    def batch_size_for_tasks(self) -> int:
+        if self.batch_size:
+            return self.batch_size
+        if self.remote_enabled:
+            try:
+                value = int(sheets_sync.get_settings().get("batch_size") or 10)
+                if value > 0:
+                    return value
+            except Exception:
+                self.log.exception("could not read the batch size")
+        return 10
+
+    def _deferred(self, task) -> bool:
+        """Work this build cannot run yet: a profile scan needs the browser."""
+        if str(task.get("command") or "").upper() != "DISCOVER":
+            return False
+        url = str(task.get("source_url") or "")
+        return bool(url) and instagram.is_profile_url(url) and "instagram.com" in url.lower()
+
     def tick(self):
-        """Reconcile the sheet, reap stalls, report the queue. Never claims."""
+        """Reconcile, reap stalls, then run at most one task."""
         self.heartbeat(status="POLLING")
         summary = {}
         if self.remote_enabled:
@@ -285,11 +323,234 @@ class Worker:
 
         ready = task_store.list_tasks(list(READY_STATUSES), limit=10000)
         self.queue_depth = len(ready)
-        self.current_task = None
+        self.last_summary = {
+            "reconcile": summary, "reaped": reaped,
+            "queue_depth": self.queue_depth, "executed": None,
+        }
+
+        if self.dry_run or not ready:
+            self.heartbeat(status="IDLE", reaped=reaped)
+            self.log.info("queue ready=%d reaped=%d", self.queue_depth, len(reaped))
+            return self.last_summary
+
+        control = self.control()
+        if control != "RUN":
+            self.log.info("global control is %s; not claiming", control)
+            self.heartbeat(status="PAUSED", reaped=reaped)
+            return self.last_summary
+
+        deferred = {task["task_id"] for task in ready if self._deferred(task)}
+        task = task_store.claim(self.worker_id, exclude=deferred)
+        if task is None:
+            self.heartbeat(status="IDLE", reaped=reaped)
+            return self.last_summary
+
+        self.current_task = task["task_id"]
+        self.last_summary["executed"] = task["task_id"]
+        self.heartbeat(status="RUNNING", reaped=reaped)
+        try:
+            self.execute_one(task)
+        except Exception as exc:  # noqa: BLE001 - one task must not kill the loop
+            self.last_error = f"task {task['task_id']} crashed: {exc}"[:2000]
+            self.log.exception("task crashed")
+            try:
+                task_store.fail(task["task_id"], self.worker_id, self.last_error)
+                sheet_tasks.write_status(
+                    task["task_id"], "FAILED", result=self.last_error,
+                    content_ids=task.get("content_ids") or "", command="",
+                )
+            except Exception:
+                self.log.exception("could not record the crashed task")
+        finally:
+            self.current_task = None
+
+        ready = task_store.list_tasks(list(READY_STATUSES), limit=10000)
+        self.queue_depth = len(ready)
         self.heartbeat(status="IDLE", reaped=reaped)
-        self.last_summary = {"reconcile": summary, "reaped": reaped, "queue_depth": self.queue_depth}
-        self.log.info("queue ready=%d reaped=%d", self.queue_depth, len(reaped))
         return self.last_summary
+
+    # -- task execution -----------------------------------------------------
+
+    def execute_one(self, task) -> None:
+        command = str(task.get("command") or "").upper()
+        if command == "DISCOVER":
+            if self._deferred(task):
+                task_store.release(
+                    task["task_id"], self.worker_id,
+                    reason="profile scan awaiting the browser", event="DEFERRED",
+                )
+                return
+            self._run_discover(task)
+            return
+        if command in {"DOWNLOAD", "RETRY"}:
+            self._run_download(task, only_failed=command == "RETRY")
+            return
+        self._fail_task(task, f"Unknown command: {command or '(empty)'}")
+
+    def _write(self, task, status, result, content_ids=None, command=None):
+        """Mirror a status to the Sheet without letting Sheets stop the work.
+
+        The queue is authoritative; a transient Sheet failure is logged and
+        retried by the next status write instead of failing a valid task.
+        """
+        try:
+            return sheet_tasks.write_status(
+                task["task_id"], status, result=result,
+                content_ids=str(task.get("content_ids") or "") if content_ids is None else content_ids,
+                command=command,
+            )
+        except Exception as exc:  # noqa: BLE001 - the Sheet must not own the queue
+            self.last_error = f"sheet write failed for {task['task_id']}: {exc}"[:2000]
+            self.log.exception("could not write the status of task %s", task["task_id"])
+            return False
+
+    def _fail_task(self, task, message) -> None:
+        error = str(message or "Task failed")[:2000]
+        self.log.warning("task %s failed: %s", task["task_id"], error)
+        if task_store.fail(task["task_id"], self.worker_id, error):
+            self._write(task, "FAILED", error, command="")
+
+    def _mirror_catalogue(self) -> None:
+        if not self.remote_enabled:
+            return
+        sync = self.catalogue_sync or sheets_sync.sync_catalogue
+        try:
+            sync(get_assets())
+        except Exception:
+            self.log.exception("catalogue sync failed")
+
+    def _run_discover(self, task) -> None:
+        url = str(task.get("source_url") or "").strip()
+        if not url:
+            self._fail_task(task, "Source URL is empty")
+            return
+        self._write(task, "DISCOVERING", "Discovering source…", command="")
+        try:
+            found = acquisition.discover_source(url, 500)
+            imported = acquisition.import_items(found)
+        except Exception as exc:
+            self._fail_task(task, str(exc))
+            return
+        result = (
+            f"Discovered {len(found)} · {imported['added']} new · "
+            f"{imported['skipped']} already catalogued"
+        )
+        content_ids = ", ".join(imported["ids"])[:45000]
+        if task_store.complete(task["task_id"], self.worker_id, result=result, content_ids=content_ids):
+            self._write(task, "IMPORTED", result, content_ids=content_ids, command="")
+            self._mirror_catalogue()
+
+    def _run_download(self, task, only_failed=False) -> None:
+        task_id = task["task_id"]
+        content_ids = str(task.get("content_ids") or "")
+        wanted = [value.strip() for value in content_ids.split(",") if value.strip()]
+        if not wanted:
+            # Contract §9 I5: never re-discover from a DOWNLOAD row.
+            self._fail_task(task, "No Content IDs on this row. Run DISCOVER first.")
+            return
+
+        assets = acquisition.select_assets(get_assets(), wanted)
+        if not assets:
+            self._fail_task(task, "No catalogue row matches this task's Content IDs.")
+            return
+
+        if only_failed:
+            for asset in assets:
+                if str(asset.get("status") or "").lower() == "failed":
+                    update_asset_status(asset["id"], "Queued", error=None)
+            assets = acquisition.select_assets(get_assets(), wanted)
+
+        pending = [a for a in assets if str(a.get("status") or "").lower() == "queued"]
+        if not pending:
+            failed = [a for a in assets if str(a.get("status") or "").lower() == "failed"]
+            if failed:
+                self._finish_download(task, assets, content_ids)
+            else:
+                result = f"All {len(assets)} item(s) already downloaded"
+                if task_store.complete(task_id, self.worker_id, result=result):
+                    self._write(task, "DOWNLOADED", result, content_ids=content_ids, command="")
+            return
+
+        batch_size = self.batch_size_for_tasks()
+        batch = pending[:batch_size]
+        self._write(
+            task, "DOWNLOADING",
+            f"Processing batch of {len(batch)} · configured batch size {batch_size}",
+            content_ids=content_ids, command="DOWNLOAD",
+        )
+
+        stop = {}
+
+        def should_stop():
+            if not task_store.renew_lease(task_id, self.worker_id):
+                stop["reason"] = "LEASE_LOST"
+                return True
+            try:
+                live = next(
+                    (row for row in sheet_tasks.read_inbox() if str(row.get("Task ID") or "") == task_id),
+                    None,
+                )
+            except Exception:  # noqa: BLE001 - a read failure must not abort a batch
+                self.log.exception("could not read the inbox while downloading; continuing")
+                live = None
+            if live and str(live.get("Command") or "").strip().upper() == "CANCEL":
+                stop["reason"] = "CANCEL"
+                return True
+            control = self.control()
+            if control != "RUN":
+                stop["reason"] = control
+                return True
+            return False
+
+        acquisition.run_batch(batch, should_stop=should_stop, pause=2.0)
+
+        if stop:
+            reason = stop.get("reason")
+            if reason == "CANCEL":
+                task_store.cancel(task_id)
+                self._write(
+                    task, "CANCELLED",
+                    "Cancelled between files; completed downloads are retained and "
+                    "remaining items stay queued.",
+                    content_ids=content_ids, command="",
+                )
+            elif reason in {"PAUSE", "STOP"}:
+                task_store.release(task_id, self.worker_id, reason=f"control is {reason}")
+                self._write(
+                    task, "PAUSED" if reason == "PAUSE" else "STOPPED",
+                    "Stopped between files; remaining items remain queued.",
+                    content_ids=content_ids, command="DOWNLOAD",
+                )
+            else:
+                self.log.info("task %s lost its lease; no result written", task_id)
+            return
+
+        self._finish_download(task, assets, content_ids)
+
+    def _finish_download(self, task, assets, content_ids) -> None:
+        task_id = task["task_id"]
+        refreshed = acquisition.select_assets(get_assets(), content_ids.split(","))
+        total = len(assets)
+        downloaded = sum(1 for a in refreshed if str(a.get("status") or "").lower() == "downloaded")
+        failed = sum(1 for a in refreshed if str(a.get("status") or "").lower() == "failed")
+        pending = sum(1 for a in refreshed if str(a.get("status") or "").lower() == "queued")
+
+        if pending:
+            task_store.release(task_id, self.worker_id, reason=f"{pending} items remain", event="BATCHED")
+            self._write(
+                task, "DOWNLOADING",
+                f"Downloaded {downloaded}/{total} · {pending} remaining · {failed} failed",
+                content_ids=content_ids.strip(), command="DOWNLOAD",
+            )
+        elif failed:
+            error = f"Downloaded {downloaded}/{total} · {failed} failed"
+            if task_store.fail(task_id, self.worker_id, error):
+                self._write(task, "FAILED", error, content_ids=content_ids, command="")
+        else:
+            result = f"Downloaded {downloaded}/{total} successfully"
+            if task_store.complete(task_id, self.worker_id, result=result):
+                self._write(task, "DOWNLOADED", result, content_ids=content_ids, command="")
+        self._mirror_catalogue()
 
     def _wait(self, seconds) -> None:
         """Sleep in slices so a stop signal and the heartbeat stay responsive."""
