@@ -31,11 +31,12 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 - [x] **7. Task contract** — `docs/sheets-task-contract.md`, schema, status machine, leases, column layout · S
 - [x] **8. Fake Sheets + failing isolation tests** — reproduce F1, F2 and the scan-slot loss without network · M — 3 red tests, `--runxfail` proves them
 
-**Checkpoint B** — audit and contract written · red tests demonstrate the defects on demand · `Task ID` placement already approved · **awaiting user review before implementation**
+**Checkpoint B** — audit and contract written · red tests demonstrate the defects on demand · `Task ID` placement already approved · **awaiting user review before implementation**, including contract §10 (creator ownership and shortcode dedupe)
 
 ## Phase 2 — Task engine
 
-- [ ] **9. Additive migration** — `inbox_tasks`, `task_events`, indexes, WAL · S
+- [ ] **9. Additive migration** — `inbox_tasks`, `task_events`, `requested_creator`, shortcode index, WAL · S
+- [ ] **9b. Creator ownership + dedupe** — requested creator owns the asset, coauthors stay metadata, `/p/X/` and `/reel/X/` collapse · M
 - [ ] **10. Task store** — lease claim, complete, fail, park, event log · M
 - [ ] **11. Extract acquisition core** — `core/acquisition.py`, no behaviour change · M
 - [ ] **12. Sheet ⇄ task reconciliation** — assign IDs, match by ID, detect moved/duplicate rows · M
@@ -76,3 +77,13 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 - [ ] **27. Publish** — GitHub repo, `v2.1.0` tag, release notes with backup warning · S
 
 **Checkpoint G** — fresh clone works per README · no secrets in history · user approves going public
+
+## User-reported issues
+
+| # | Report | Where it is handled |
+|---|---|---|
+| U1 | Only the last `DISCOVER` is acted on; rows in between are skipped | F1 · Tasks 12, 15 |
+| U2 | A collab Reel is shown under two creators, and the second one gets its own spreadsheet tab | §10 · Task 9b |
+| U3 | "Only the creator I requested should be catalogued; other users found there should not be added" | §10.2 · Task 9b |
+
+Open questions still unanswered: the rest of the user's known-issues list (needed before Phase 5), and the public name/handle + tagline for the README.

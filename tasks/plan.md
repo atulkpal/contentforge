@@ -207,23 +207,38 @@ Also worth keeping: `INSERT OR IGNORE` on `source_url` is already idempotent, JS
 **Estimated scope:** M
 
 #### Checkpoint B — after Tasks 6–8
-- [ ] Audit reviewed and accepted
+- [x] Audit reviewed and accepted
 - [ ] Contract approved by the user
-- [ ] Failing tests demonstrate F1 and F3 on demand
+- [x] Failing tests demonstrate F1 and F3 on demand
 - [ ] User confirms the `Task ID` column placement before any live sheet change
+- [ ] User confirms contract §10: requested creator owns the asset, coauthors stay metadata
 
 ### Phase 2 — Task engine
 
 #### Task 9: Additive database migration
-**Description:** Extend `database.initialize()` with `inbox_tasks`, `task_events`, and indexes. Idempotent, additive only. Enable `PRAGMA journal_mode=WAL` and `busy_timeout` in `connect()` (pending user approval — see Open Questions).
+**Description:** Extend `database.initialize()` with `inbox_tasks`, `task_events`, `assets.requested_creator` (nullable, no backfill) and the indexes, including the partial shortcode expression index from contract §10.3. Idempotent, additive only. Enable `PRAGMA journal_mode=WAL` and `busy_timeout` in `connect()` (pending user approval — see Open Questions).
 **Acceptance criteria:**
 - [ ] Running `initialize()` twice is a no-op the second time
 - [ ] Existing `assets` rows unchanged (count and checksum of `assert` columns compared before/after)
+- [ ] `requested_creator` is NULL on every pre-existing row
 - [ ] Tested against a copy, then against the live DB with the Task 1 backup in place
 **Verification:** `pytest tests/test_migration.py -q`; before/after row count and `sha256` of `select * from assets order by id`.
 **Dependencies:** Task 1
 **Files likely touched:** `database.py`, `tests/test_migration.py`
 **Estimated scope:** S
+
+#### Task 9b: Creator ownership and shortcode dedupe
+**Description:** Implement contract §10: stamp `requested_creator` on scan-discovered assets, make `repair_instagram_creator` leave scan-owned assets and their media alone, record coauthors in `metadata_json`, resolve an Instagram shortcode in `add_asset` before inserting, and add `find_duplicate_shortcodes()`.
+**Acceptance criteria:**
+- [ ] A collab post found on a requested profile is owned by that profile
+- [ ] `/p/X/` and `/reel/X/` collapse to one row
+- [ ] Coauthors never appear in `creator`
+- [ ] Creator tabs and the UI creator list group by `COALESCE(requested_creator, creator)`
+- [ ] No existing row, folder or tab is renamed, moved or deleted
+**Verification:** `pytest tests/test_creator_ownership.py -q`; before/after `assets` count and creators list.
+**Dependencies:** Task 9
+**Files likely touched:** `database.py`, `app.py`, `sheets_sync.py`, `tests/test_creator_ownership.py`
+**Estimated scope:** M
 
 #### Task 10: Task store with lease-based claiming
 **Description:** `task_store.py`: create from sheet row, claim with lease token and expiry, complete, fail with error, cancel, park as `ROW_MISMATCH`, append `task_events`. Atomic claim via a single `UPDATE ... WHERE status='QUEUED' AND (lease_expires IS NULL OR lease_expires < ?)`.

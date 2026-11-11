@@ -236,3 +236,65 @@ Rules:
 | I6 | A task cannot be claimed twice | `test_task_store.py::test_double_claim_returns_one_winner` |
 | I7 | Restart resumes without duplicating completed assets | `test_worker_resume.py::test_resume_skips_downloaded` |
 | I8 | Every row exposes a stable `Task ID` after reconcile | `test_isolation.py::test_inbox_row_exposes_stable_task_id` |
+| I9 | A collab post found on a requested profile stays owned by that profile and creates no second creator tab | `test_creator_ownership.py::test_scan_owner_is_not_overwritten` |
+| I10 | The same shortcode arriving as `/p/X/` and `/reel/X/` yields one catalogue row | `test_creator_ownership.py::test_shortcode_routes_collapse` |
+| I11 | Coauthor names are recorded in metadata, never in `creator` | `test_creator_ownership.py::test_coauthors_stay_in_metadata` |
+
+## 10. Creator ownership
+
+Added after the user reported that a collab Reel appears under two creators and produces an extra tab in the spreadsheet.
+
+### 10.1 What is happening, measured
+
+The live catalogue holds 743 assets across 18 creator names. Six of those names own exactly one asset. 620 of the 3,343 gallery-dl sidecars on disk carry a `coauthors` list; 53 rows already have one in `metadata_json`.
+
+Two independent mechanisms create a second creator for one piece of media:
+
+1. **Sidecar re-ownership.** A profile scan records `creator` as the scanned handle (`instagram_worker.py:202`). When the media is later downloaded, `repair_instagram_creator` (`app.py:102-132`) trusts the sidecar's `username` — the post's *primary author* — and rewrites `creator`, moves the file into that author's folder, and therefore creates a new creator tab. Any collab on the requested grid is silently handed to the other account.
+2. **Two URL routes, one shortcode.** `assets.source_url` is `UNIQUE`, but `https://www.instagram.com/p/X/` and `https://www.instagram.com/reel/X/` are different strings. The catalogue already contains one such pair (`ExamplePost6`).
+
+Both are data-shape bugs, not sheet bugs, so they are fixed in the catalogue rather than patched in the projection.
+
+### 10.2 Rule
+
+**An asset belongs to the creator the user asked for.**
+
+| Origin | Owner |
+|---|---|
+| Profile scan | The scanned handle. |
+| Individual URL | The author resolved from the page or sidecar. |
+
+- Coauthors are metadata, never owners. They live in `metadata_json.coauthors`, appear in a read-only `Collaborators` column on `ALL CONTENT` and the creator tabs, and are searchable. They never get a tab, a dropdown entry, a folder, or an inbox row.
+- `repair_instagram_creator` may still correct `creator` and file placement for URL-originated assets. For scan-originated assets it must not change the owner and must not move media.
+- Creator tabs and the UI creator list both group by `COALESCE(requested_creator, creator)`.
+
+### 10.3 Schema (still additive, no row rewrite)
+
+```sql
+ALTER TABLE assets ADD COLUMN requested_creator TEXT;  -- NULL on every existing row
+CREATE INDEX IF NOT EXISTS idx_assets_instagram_shortcode
+    ON assets(lower(extractor_id)) WHERE platform = 'Instagram';
+```
+
+- `requested_creator` is `NULL` for all 743 existing rows, so `COALESCE` reproduces today's grouping exactly. No backfill, no update.
+- The shortcode index is an expression index; it makes duplicate lookups cheap without adding a column or writing to any row.
+
+### 10.4 Deduplication
+
+`database.add_asset` resolves an Instagram shortcode before inserting:
+
+1. Look up `lower(extractor_id)` for the same platform.
+2. If a row exists, do not insert a second one. Attach the newly seen URL and any coauthors to the existing row's `metadata_json`.
+3. If no row exists, insert normally.
+
+This collapses `/p/X/` and `/reel/X/`, trailing slashes, `reels` vs `reel`, and mobile/host variants into one row. The single pair already in the database is left untouched and reported by `find_duplicate_shortcodes()`, which the UI may surface. Deleting or merging it requires an explicit user action.
+
+### 10.5 Collab found on two requested profiles
+
+First scan wins. One row, one owner, no duplicate, deterministic because reconciliation processes tasks FIFO. The second profile's scan still counts the link as seen for that profile's progress file, so it is not re-emitted forever.
+
+### 10.6 What this deliberately does not change
+
+- Existing creators, folders and tabs are not renamed or removed. The six single-asset names stay; some are genuine single-URL submissions and the tool cannot prove otherwise.
+- No sidecar is deleted, and no media file is moved as part of the migration.
+- A one-time "merge these into their owner" tool is possible later, but only as an explicit, previewed action with a count and a confirmation, never automatically.
