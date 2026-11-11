@@ -27,11 +27,11 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 
 ## Phase 1 — Audit and contract
 
-- [ ] **6. Remote-workflow audit** — `docs/sheets-audit.md`, findings F1–F10 with file:line evidence · S
-- [ ] **7. Task contract** — `docs/sheets-task-contract.md`, schema, status machine, leases, column layout · S
-- [ ] **8. Fake Sheets + failing isolation tests** — reproduce F1 and F3 without network · M
+- [x] **6. Remote-workflow audit** — `docs/sheets-audit.md`, findings F1–F10 with file:line evidence · S
+- [x] **7. Task contract** — `docs/sheets-task-contract.md`, schema, status machine, leases, column layout · S
+- [x] **8. Fake Sheets + failing isolation tests** — reproduce F1, F2 and the scan-slot loss without network · M — 3 red tests, `--runxfail` proves them
 
-**Checkpoint B** — audit accepted · contract approved · tests fail for the right reasons
+**Checkpoint B** — audit and contract written · red tests demonstrate the defects on demand · `Task ID` placement already approved · **awaiting user review before implementation**
 
 ## Phase 2 — Task engine
 
