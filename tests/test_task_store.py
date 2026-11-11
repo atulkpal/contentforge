@@ -114,12 +114,12 @@ def test_release_refuses_a_lease_it_does_not_hold(store):
     assert store.get_task("t1")["status"] == "RUNNING"
 
 
-def test_expired_lease_is_requeued(store):
+def test_expired_lease_is_marked_stalled_and_claimable(store):
     queued(store)
     first = store.claim("worker-1", ttl=60)
     expire(store, "t1")
     assert store.reap_expired() == ["t1"]
-    assert store.get_task("t1")["status"] == "QUEUED"
+    assert store.get_task("t1")["status"] == "STALLED"
     second = store.claim("worker-2")
     assert second["task_id"] == "t1"
     assert second["attempt"] == first["attempt"] + 1

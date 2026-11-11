@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -195,6 +196,8 @@ class Worker:
         self.batch_size = int(batch_size) if batch_size else None
         self.catalogue_sync = catalogue_sync
         self._dirty_content_ids = set()
+        self._reclaim_orphans = True
+        self._published = None
         self.scan_timeout = float(scan_timeout)
         self.scan_poll = float(scan_poll)
 
@@ -221,6 +224,7 @@ class Worker:
         if not self.started:
             return
         self.status = "STOPPED"
+        self.publish_status("STOPPED", "Worker stopped. Remote commands wait until it starts again.")
         try:
             self.flush_catalogue()
         except Exception:  # noqa: BLE001 - stopping must not fail on Sheets
@@ -319,7 +323,14 @@ class Worker:
         reaped = []
         if not self.dry_run:
             try:
-                reaped = task_store.reap_expired()
+                # The lock proves no other worker is alive, so on the first
+                # pass every RUNNING lease is an orphan from a killed worker:
+                # reclaim it now instead of waiting out the lease.
+                reaped = task_store.reap_expired(
+                    now=math.inf if self._reclaim_orphans else None
+                )
+                self._reclaim_orphans = False
+                self._report_reaped(reaped)
             except Exception as exc:  # noqa: BLE001
                 self.last_error = f"reaper failed: {exc}"[:2000]
                 self.log.exception("lease reaper failed")
@@ -333,6 +344,7 @@ class Worker:
 
         if self.dry_run or not ready:
             self.flush_catalogue()
+            self.publish_status("IDLE", "Queue empty. Waiting for INBOX commands.")
             self.heartbeat(status="IDLE", reaped=reaped)
             self.log.info("queue ready=%d reaped=%d", self.queue_depth, len(reaped))
             return self.last_summary
@@ -340,6 +352,10 @@ class Worker:
         control = self.control()
         if control != "RUN":
             self.log.info("global control is %s; not claiming", control)
+            self.publish_status(
+                "PAUSED" if control == "PAUSE" else "STOPPED",
+                f"{self.queue_depth} task(s) waiting; set Global Command to RUN to continue.",
+            )
             self.heartbeat(status="PAUSED", reaped=reaped)
             return self.last_summary
 
@@ -350,6 +366,7 @@ class Worker:
 
         self.current_task = task["task_id"]
         self.last_summary["executed"] = task["task_id"]
+        self.publish_status("RUNNING", self._describe(task))
         self.heartbeat(status="RUNNING", reaped=reaped)
         try:
             self.execute_one(task)
@@ -372,6 +389,9 @@ class Worker:
         if not ready:
             # The burst is over: one catalogue write for everything it changed.
             self.flush_catalogue()
+            message = (f"Last error: {self.last_error}" if self.last_error
+                       else "Queue empty. Waiting for INBOX commands.")
+            self.publish_status("IDLE", message)
         self.heartbeat(status="IDLE", reaped=reaped)
         return self.last_summary
 
@@ -413,6 +433,45 @@ class Worker:
         self.log.warning("task %s failed: %s", task["task_id"], error)
         if task_store.fail(task["task_id"], self.worker_id, error):
             self._write(task, "FAILED", error, command="")
+
+    @staticmethod
+    def _describe(task) -> str:
+        row = task.get("sheet_row")
+        where = f"row {row}" if row else "local task"
+        command = str(task.get("command") or "").upper()
+        return f"{command} {where}: {str(task.get('source_url') or '')[:120]}"
+
+    def publish_status(self, status, message) -> None:
+        """Mirror the worker state to the INBOX ``Worker Status`` cells.
+
+        Written only when it changes, so an idle worker costs no Sheet calls.
+        """
+        if not self.remote_enabled or self.dry_run:
+            return
+        value = (str(status), str(message))
+        if value == self._published:
+            return
+        try:
+            sheets_sync.set_control_status(*value)
+            self._published = value
+        except Exception:  # noqa: BLE001 - the panel must never stop the work
+            self.log.exception("could not update the Worker Status cells")
+
+    def _report_reaped(self, reaped) -> None:
+        """Tell each reaped task's own row what happened to it."""
+        for task_id in reaped:
+            task = task_store.get_task(task_id) or {"task_id": task_id}
+            status = str(task.get("status") or "").upper()
+            if status == "FAILED":
+                message = task.get("error") or "Lease expired after repeated attempts"
+                self._write(task, "FAILED", message, command="")
+            else:
+                self._write(
+                    task, "STALLED",
+                    "The worker stopped during this task; it resumes on the next pass.",
+                    command=task.get("command") or None,
+                )
+            self.log.warning("task %s %s after a stopped worker", task_id, status.lower())
 
     def _mirror_catalogue(self, content_ids="") -> None:
         """Remember which catalogue rows changed; ``flush_catalogue`` writes them.

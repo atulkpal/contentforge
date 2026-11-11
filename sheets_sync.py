@@ -531,10 +531,11 @@ def get_control():
 def set_control_status(status, message=""):
     service = ensure_inbox()
     stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    for cell, value in (("K6", status), ("K7", message), ("K8", stamp)):
-        _execute_with_backoff(service.spreadsheets().values().update(
-            spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!{cell}",
-            valueInputOption="RAW", body={"values":[[value]]}))
+    # One write for the three contiguous cells instead of three round trips.
+    _execute_with_backoff(service.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!K6:K8",
+        valueInputOption="RAW",
+        body={"values": [[str(status)], [str(message)[:500]], [stamp]]}))
     _invalidate_reads(f"'{INBOX_TAB}'!J5:K8")
 
 

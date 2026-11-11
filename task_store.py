@@ -99,7 +99,7 @@ def claim(worker_id, ttl=DEFAULT_TTL, exclude=None):
                    attempt=attempt+1, updated_at=CURRENT_TIMESTAMP
              WHERE task_id = (
                    SELECT task_id FROM inbox_tasks
-                    WHERE status='QUEUED'
+                    WHERE status IN ('QUEUED', 'STALLED')
                       AND (lease_expires IS NULL OR lease_expires < ?){clause}
                     ORDER BY created_at, rowid
                     LIMIT 1
@@ -218,7 +218,13 @@ def supersede(task_id, reason="source URL changed") -> bool:
 
 
 def reap_expired(now=None, max_attempts=MAX_ATTEMPTS) -> list[str]:
-    """Requeue tasks whose lease expired; fail them after ``max_attempts``."""
+    """Mark tasks whose lease expired ``STALLED``; fail them after ``max_attempts``.
+
+    ``STALLED`` is claimable like ``QUEUED`` but tells the user, on the row,
+    that a worker stopped in the middle of this task and it will resume.
+    Pass ``now=math.inf`` to reclaim every running lease, which is safe only
+    when the single-instance lock proves no other worker is alive.
+    """
     now = time.time() if now is None else float(now)
     reaped = []
     with _tx() as conn:
@@ -241,11 +247,10 @@ def reap_expired(now=None, max_attempts=MAX_ATTEMPTS) -> list[str]:
             else:
                 conn.execute("""
                     UPDATE inbox_tasks
-                       SET status='QUEUED', lease_id=NULL, lease_expires=NULL,
+                       SET status='STALLED', lease_id=NULL, lease_expires=NULL,
                            updated_at=CURRENT_TIMESTAMP
                      WHERE task_id=? AND status='RUNNING'
                 """, (task_id,))
-                _event(conn, task_id, "QUEUED", "requeued after stalled lease")
             reaped.append(task_id)
     return reaped
 
