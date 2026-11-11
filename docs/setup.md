@@ -56,13 +56,13 @@ The current build keeps the spreadsheet ID in `sheets_sync.py` as `SPREADSHEET_I
 
 ### Authorize
 
-Start the app, open **Settings**, and press **Connect Google / Sync full catalogue**. A browser window opens for the local OAuth flow. The token is written to `data/google_token.json` and refreshed automatically.
+Start the app, open **Settings**, and press **Connect Google account**. A browser window opens for the local OAuth flow. The token is written to `data/google_token.json` and refreshed automatically; if it is ever revoked, ContentForge asks you to sign in again.
 
 The sync creates:
 
 - `ALL CONTENT` — the full catalogue, 21 columns
 - one tab per creator
-- `INBOX` — A:H for commands, J:M for settings and control, N for help
+- `INBOX` — A:H for commands, I for the Task ID (filled in by ContentForge), K:N for settings and control, O for help
 
 ### Use the inbox
 
@@ -74,7 +74,7 @@ The sync creates:
 
 `CANCEL` stops that row between files. `RETRY` requeues only its failed items. The global `RUN` / `PAUSE` / `STOP` cell and the batch size live in the panels to the right.
 
-Keep the ContentForge browser tab open while using the inbox in the current build. Remote polling stops when the session closes.
+The background worker reads the inbox every 15 seconds, so the UI does not need to be open. Install it to start at logon with `install_scheduled_task.ps1` (see `docs/operations.md`). Several rows can run at once; each gets only its own result, even if you sort the sheet meanwhile.
 
 ## 5. Troubleshooting
 

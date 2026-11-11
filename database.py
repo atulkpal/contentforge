@@ -237,15 +237,6 @@ def delete_queued_assets(asset_ids):
         return cur.rowcount
 
 
-def record_audit_event(event_type, entity_id=None, details=None):
-    import json
-    with connect() as conn:
-        conn.execute("INSERT INTO audit_events (event_type, entity_id, details) VALUES (?, ?, ?)",
-                     (str(event_type), None if entity_id is None else str(entity_id),
-                      json.dumps(details, ensure_ascii=False, default=str) if not isinstance(details, str) else details))
-
-
-
 def update_asset_metadata(asset_id, metadata_json, file_path=None, creator=None):
     with connect() as conn:
         conn.execute("""UPDATE assets SET metadata_json=?, file_path=COALESCE(?,file_path),

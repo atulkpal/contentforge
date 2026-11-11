@@ -362,14 +362,6 @@ def record_event(task_id, event, detail=None):
         _event(conn, task_id, event, detail)
 
 
-def last_event(task_id):
-    with _tx() as conn:
-        row = conn.execute(
-            "SELECT event FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)
-        ).fetchone()
-        return row["event"] if row else None
-
-
 def recent(limit=15):
     """Newest tasks first, for the UI's task list."""
     with _tx() as conn:

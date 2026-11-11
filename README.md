@@ -104,7 +104,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the module map, the data 
 
 ## Project status
 
-The application works and is in daily use. It is being prepared for a public release: the remote-control path is moving out of the Streamlit process into a dedicated worker, and spreadsheet rows are gaining a stable task identity so concurrent commands cannot interfere. Until that lands, keep one ContentForge browser tab open while using the Sheets inbox — polling runs inside the UI session.
+The application works and is in daily use. Remote control runs in a detached background worker that starts at logon, so the UI can stay closed. Every INBOX row has a stable Task ID, and concurrent commands cannot interfere with each other (see `docs/task23-interference.md`). It is being prepared for a public release.
 
 ## Rights and legal
 

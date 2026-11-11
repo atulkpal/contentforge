@@ -36,3 +36,6 @@ desktop.ini
 .env.*
 .streamlit/secrets.toml
 config.local.json
+
+# ---- generated knowledge graph (graphify) ----
+graphify-out/

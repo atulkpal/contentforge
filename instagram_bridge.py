@@ -1,7 +1,7 @@
 """Loopback-only bridge for ContentForge's Chrome extension."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import json, threading, time, uuid
+import json, threading
 ROOT=Path(__file__).resolve().parent
 DATA=ROOT/'data'
 INBOX=DATA/'instagram_extension_inbox.json'
@@ -15,16 +15,6 @@ _lock=threading.Lock()
 def _read(path, default):
     try: return json.loads(path.read_text(encoding='utf-8'))
     except Exception: return default
-
-def queue_profile_scan(url, limit=50):
-    DATA.mkdir(parents=True,exist_ok=True)
-    request_id=uuid.uuid4().hex
-    SCAN_RESULT.unlink(missing_ok=True)
-    SCAN_COMMAND.write_text(json.dumps({'request_id':request_id,'url':url,'limit':int(limit),'created_at':time.time(),'claimed':False}),encoding='utf-8')
-    return request_id
-
-def get_profile_scan_result():
-    return _read(SCAN_RESULT,{})
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*_): pass

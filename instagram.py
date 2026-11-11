@@ -27,19 +27,6 @@ def is_profile_url(url: str) -> bool:
     parts = [x for x in urlparse(url).path.split("/") if x]
     return len(parts) == 1 and parts[0].lower() not in {"p", "reel", "reels", "tv", "stories", "explore"}
 
-def _write_netscape_cookies(cookies, path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["# Netscape HTTP Cookie File"]
-    for c in cookies:
-        domain = c.get("domain", "")
-        include_subdomains = "TRUE" if domain.startswith(".") else "FALSE"
-        secure = "TRUE" if c.get("secure") else "FALSE"
-        expires = int(c.get("expires", 0) or 0)
-        lines.append("\t".join([domain, include_subdomains, c.get("path", "/"), secure, str(expires), c.get("name", ""), c.get("value", "")]))
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    try: path.chmod(0o600)
-    except OSError: pass
-
 def _worker_paths():
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
     return DATA_ROOT / "instagram_browser_state.json", DATA_ROOT / "instagram_browser_control.json", DATA_ROOT / "instagram_browser_worker.log"
@@ -331,14 +318,6 @@ def request_automatic_profile_scan(url: str, limit: int = 50, task_id: str | Non
         "status": "scanning",
         "message": "Automatic profile scan queued for the dedicated ContentForge browser. Opening the requested profile…",
     }
-
-
-def clear_browser_results():
-    state_path, _, _ = _worker_paths()
-    current = get_browser_state()
-    current["result"] = []
-    current["status"] = "ready"
-    state_path.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def scan_instagram_profile(url: str, limit: int = 50, scroll_rounds: int = 18):
