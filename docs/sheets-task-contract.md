@@ -1,0 +1,238 @@
+# Google Sheets task contract
+
+**Status:** proposed, implemented in Tasks 9–12 and 21–22.
+**Companion:** `docs/sheets-audit.md` describes what is broken today. This document defines the replacement.
+
+## Goal
+
+A row in the INBOX is a task with a stable identity. Two rows can never influence each other, a row can move or be edited without losing its work, and the local database — not the spreadsheet — decides what is pending.
+
+## Non-goals
+
+- Changing the meaning of columns A–H.
+- Adding commands or settings.
+- Multi-user or concurrent editors. One person, one spreadsheet.
+- Changing how media is named or where it is stored.
+
+## 1. Identity
+
+### 1.1 Task ID
+
+`Task ID` is a UUID4 hex string (32 characters) stored in `INBOX!I`.
+
+- Assigned by ContentForge the first time a row is seen with a non-empty `Command` and an empty `Task ID`.
+- Written once. Never regenerated while the row keeps the same URL.
+- All status writes locate the row by scanning column I for this value.
+- `Submitted At` is **not** identity: rows are copied, sorted and edited.
+
+### 1.2 Row numbers
+
+A row number may be recorded as a hint (`inbox_tasks.sheet_row`) to make lookups cheaper. It is never trusted for a write. If the ID is not found at the recorded row, the whole column is searched.
+
+### 1.3 Duplicate IDs
+
+Copy-paste produces two rows with the same ID.
+
+- The **lowest row number** owns the ID.
+- Every other occurrence is not processed and receives `Result = "Duplicate Task ID — clear column I to re-issue"`.
+- Column I on the duplicate is **not** cleared automatically: clearing it would silently create a second live task. The user clears it deliberately, and the next poll assigns a fresh ID.
+- No status write ever targets a duplicate.
+
+### 1.4 URL edited after assignment
+
+If a row keeps its `Task ID` but its `Source URL` changes:
+
+1. The existing task is marked `SUPERSEDED` and stopped if it is not running; if it is running, it finishes the current file first.
+2. A new `Task ID` is written to the row.
+3. The old task's catalogue entries are left intact. Nothing is deleted.
+
+### 1.5 Row deleted while a task runs
+
+The task completes locally. The status write detects a missing row and records `ROW_LOST` in `task_events`. The row is never recreated, and the catalogue is never rolled back.
+
+## 2. Local schema (additive only)
+
+```sql
+CREATE TABLE IF NOT EXISTS inbox_tasks (
+    task_id       TEXT PRIMARY KEY,
+    sheet_row     INTEGER,
+    source_url    TEXT NOT NULL,
+    platform      TEXT,
+    command       TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'RECEIVED',
+    content_ids   TEXT NOT NULL DEFAULT '',
+    result        TEXT NOT NULL DEFAULT '',
+    error         TEXT,
+    attempt       INTEGER NOT NULL DEFAULT 0,
+    batch_size    INTEGER,
+    lease_id      TEXT,
+    lease_expires REAL,
+    created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_tasks_status
+    ON inbox_tasks (status, lease_expires);
+
+CREATE TABLE IF NOT EXISTS task_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL,
+    event      TEXT NOT NULL,
+    detail     TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_events_task
+    ON task_events (task_id, id);
+```
+
+`assets` is unchanged. Ownership of an asset by a task is expressed through `task_events` plus the task's `content_ids`, not by a foreign key, so existing rows need no migration.
+
+## 3. Status machine
+
+### 3.1 Local statuses
+
+| Status | Meaning | Terminal |
+|---|---|---|
+| `RECEIVED` | Row seen, ID assigned, not yet reconciled | No |
+| `QUEUED` | Ready to be claimed | No |
+| `RUNNING` | Claimed by a worker with a live lease | No |
+| `DONE` | Finished successfully | Yes |
+| `FAILED` | Finished with an error recorded | Yes |
+| `CANCELLED` | Stopped by the user | Yes |
+| `SUPERSEDED` | URL changed; replaced by a new task | Yes |
+| `STALLED` | Lease expired without completion | No — requeued |
+
+### 3.2 Sheet vocabulary (unchanged for the user)
+
+| Local | Sheet `Status` |
+|---|---|
+| `RECEIVED`/`QUEUED` | `QUEUED` |
+| `RUNNING` + DISCOVER | `DISCOVERING` |
+| `RUNNING` + DOWNLOAD | `DOWNLOADING` |
+| `DONE` + DISCOVER | `IMPORTED` |
+| `DONE` + DOWNLOAD | `DOWNLOADED` |
+| `DONE` + CANCEL | `CANCELLED` |
+| `FAILED` | `FAILED` |
+| `STALLED` | `STALLED` |
+| `SUPERSEDED` | `IMPORTED` (previous result retained) |
+
+### 3.3 Transitions
+
+| From | Event | To |
+|---|---|---|
+| `RECEIVED` | Row validated | `QUEUED` |
+| `QUEUED` | Claimed by worker | `RUNNING` |
+| `RUNNING` | Work finished | `DONE` |
+| `RUNNING` | Work raised | `FAILED` |
+| `QUEUED`/`RUNNING` | `CANCEL` observed | `CANCELLED` (after current file) |
+| `RUNNING` | Lease expired | `STALLED` → `QUEUED` (attempt + 1) |
+| `QUEUED`/`RUNNING` | URL changed | `SUPERSEDED` |
+| `STALLED` | attempt ≥ 3 | `FAILED` |
+
+Only one transition is allowed per lease. A worker that lost its lease must not write a result.
+
+## 4. Lease
+
+- Claim is a single atomic statement:
+
+```sql
+UPDATE inbox_tasks
+   SET status='RUNNING', lease_id=?, lease_expires=?, attempt=attempt+1, updated_at=CURRENT_TIMESTAMP
+ WHERE task_id=?
+   AND status='QUEUED'
+   AND (lease_expires IS NULL OR lease_expires < ?);
+```
+
+A zero row count means the task was already claimed — the worker moves on without retrying.
+
+- Default TTL: 120 s.
+- The worker renews the lease before each downloaded file and after each completed asset.
+- On startup, `RUNNING` rows with an expired lease become `STALLED`, then `QUEUED`. `attempt >= 3` becomes `FAILED` with the last error preserved.
+- `CANCEL` is cooperative: it is read between files, never mid-write.
+
+## 5. Sheet layout
+
+### 5.1 Before
+
+```
+A Source URL | B Platform | C Command | D Status | E Result | F Content IDs | G Submitted At | H Updated At |
+I (empty)  | J:M panels | N help
+```
+
+### 5.2 After
+
+```
+A Source URL | B Platform | C Command | D Status | E Result | F Content IDs | G Submitted At | H Updated At |
+I Task ID  | J spacer   | K:N panels | O help
+```
+
+- A–H headers, dropdowns and widths are untouched.
+- Panels shift one column right: `J1:M8` → `K1:N8`, validation moves from `K`/`L` to `L`/`M`.
+- Help moves from `N1` to `O1`.
+- The `I` column is 34 characters wide, header `Task ID`, and is **not** protected: users need to clear it when recovering from a duplicate.
+
+### 5.3 Migration
+
+Runs once, from the app or worker, in this order:
+
+1. Verify headers `A1:H1` match the expected eight names. Abort otherwise, writing nothing.
+2. Delete legacy `CONTROL` and `SETTINGS` tabs only if they still exist **and** their values have already been mirrored into the panels.
+3. Write `Task ID` to `I1`.
+4. Assign IDs to every existing row with a non-empty `Command`.
+5. Move the panel block `J1:M8` → `K1:N8` and the help block `N` → `O`.
+6. Update data validation and column widths.
+7. Record a marker in `task_events` so a re-run is a no-op.
+
+Any failure aborts before step 3, leaving A–H intact and the sheet usable.
+
+## 6. Scan protocol
+
+Replaces the single control/result slot (finding F1).
+
+```
+data/scan_requests/<task_id>.json   {"task_id", "url", "limit", "created_at"}
+data/scan_results/<task_id>.json    {"task_id", "status", "items", "message", "discovered_total", "created_at"}
+```
+
+Rules:
+
+1. The worker lists `scan_requests/`, sorts by `created_at`, processes the oldest, then deletes the request file.
+2. It writes exactly one result file named after the task, atomically (temp file + `os.replace`).
+3. The app consumes a result only if a `RUNNING` task exists with that `task_id`. It deletes the result file after import.
+4. A result older than 30 minutes is deleted unread and the task is failed with `scan result expired`.
+5. At most one scan runs at a time, because Chrome can only show one profile. Queueing is explicit, not implicit.
+6. The legacy `instagram_browser_control.json` / `state.result` path is removed for scans. The state file still carries the human-readable status message.
+
+## 7. Write rules
+
+`write_status(task_id, ...)`:
+
+1. Read `I:I` once per poll, build `{id: [rows]}`.
+2. Look up the task.
+3. Exactly one row → write its `C:H` (or `D:H` when the command is unchanged).
+4. Zero rows → `task_events: ROW_LOST`, no write.
+5. More than one row → `task_events: ROW_AMBIGUOUS`, no write, and the task is parked as `FAILED` with an explanatory result.
+6. Never write based on a remembered row number.
+
+`Content IDs` is written only by the task that produced them, from `inbox_tasks.content_ids`.
+
+## 8. Compatibility
+
+- Existing sheets keep working: A–H are untouched and old rows receive IDs on first reconcile.
+- The app must start with no Google configuration at all. Remote features disable themselves; local features are unaffected.
+- If migration cannot run, the app logs it and continues in local-only mode. It must never block startup.
+- Rollback is "ignore column I and move the panels back", documented in `docs/operations.md`.
+
+## 9. Invariants the tests must hold
+
+| # | Invariant | Test |
+|---|---|---|
+| I1 | Reconciling an unchanged sheet performs zero writes | `test_reconcile.py::test_second_pass_is_a_noop` |
+| I2 | A row inserted above a running task does not change which task is updated | `test_isolation.py::test_status_write_follows_the_task_when_rows_shift` |
+| I3 | A duplicate `Task ID` receives no writes | `test_reconcile.py::test_duplicate_id_is_parked` |
+| I4 | Two profile scans produce two independent results | `test_scan_routing.py::test_results_are_routed_by_task_id` |
+| I5 | A `DOWNLOAD` task with empty Content IDs never re-discovers | `test_reconcile.py::test_download_does_not_rediscover` |
+| I6 | A task cannot be claimed twice | `test_task_store.py::test_double_claim_returns_one_winner` |
+| I7 | Restart resumes without duplicating completed assets | `test_worker_resume.py::test_resume_skips_downloaded` |
+| I8 | Every row exposes a stable `Task ID` after reconcile | `test_isolation.py::test_inbox_row_exposes_stable_task_id` |
