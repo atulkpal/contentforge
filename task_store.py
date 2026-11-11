@@ -1,0 +1,255 @@
+"""SQLite-backed task queue with lease-based claiming (contract §3–§7).
+
+The spreadsheet is a projection of this table, never the queue itself. A task is
+claimed with one atomic UPDATE, so two workers can never run the same row, and a
+worker that lost its lease cannot write a result.
+
+Statuses: RECEIVED → QUEUED → RUNNING → DONE / FAILED / CANCELLED / SUPERSEDED.
+An expired RUNNING lease becomes STALLED and is requeued until ``max_attempts``.
+"""
+from __future__ import annotations
+
+import time
+import uuid
+from contextlib import contextmanager
+
+from database import connect
+
+TERMINAL = frozenset({"DONE", "FAILED", "CANCELLED", "SUPERSEDED"})
+QUEUEABLE = frozenset({"RECEIVED", "STALLED"})
+DEFAULT_TTL = 120.0
+MAX_ATTEMPTS = 3
+
+
+@contextmanager
+def _tx():
+    conn = connect()
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def new_task_id() -> str:
+    """UUID4 hex, 32 characters, matching contract §1.1."""
+    return uuid.uuid4().hex
+
+
+def _event(conn, task_id, event, detail=None):
+    conn.execute(
+        "INSERT INTO task_events (task_id, event, detail) VALUES (?, ?, ?)",
+        (task_id, event, detail),
+    )
+
+
+def _row(conn, task_id):
+    row = conn.execute("SELECT * FROM inbox_tasks WHERE task_id=?", (task_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def create_task(task_id, source_url, command, *, platform=None, batch_size=None,
+                content_ids="", result="", sheet_row=None) -> bool:
+    """Insert a task in RECEIVED. Idempotent: an existing task is left alone."""
+    with _tx() as conn:
+        cur = conn.execute("""
+            INSERT OR IGNORE INTO inbox_tasks
+                (task_id, sheet_row, source_url, platform, command, status,
+                 content_ids, result, batch_size)
+            VALUES (?, ?, ?, ?, ?, 'RECEIVED', ?, ?, ?)
+        """, (task_id, sheet_row, source_url, platform, command,
+              content_ids or "", result or "", batch_size))
+        created = cur.rowcount == 1
+        if created:
+            _event(conn, task_id, "RECEIVED", command)
+        return created
+
+
+def enqueue(task_id) -> bool:
+    """RECEIVED or STALLED → QUEUED."""
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET status='QUEUED', updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND status IN ('RECEIVED', 'STALLED')
+        """, (task_id,))
+        if cur.rowcount:
+            _event(conn, task_id, "QUEUED")
+        return cur.rowcount == 1
+
+
+def claim(worker_id, ttl=DEFAULT_TTL):
+    """Atomically claim the oldest queued task. Returns the task dict or None.
+
+    One statement, so a second worker sees either no row or a row that is
+    already RUNNING. ``attempt`` increases with every claim.
+    """
+    now = time.time()
+    expires = now + float(ttl)
+    with _tx() as conn:
+        row = conn.execute("""
+            UPDATE inbox_tasks
+               SET status='RUNNING', lease_id=?, lease_expires=?,
+                   attempt=attempt+1, updated_at=CURRENT_TIMESTAMP
+             WHERE task_id = (
+                   SELECT task_id FROM inbox_tasks
+                    WHERE status='QUEUED'
+                      AND (lease_expires IS NULL OR lease_expires < ?)
+                    ORDER BY created_at, rowid
+                    LIMIT 1
+             )
+            RETURNING *
+        """, (worker_id, expires, now)).fetchone()
+        if row:
+            _event(conn, row["task_id"], "RUNNING", f"lease={worker_id} attempt={row['attempt']}")
+        return dict(row) if row else None
+
+
+def renew_lease(task_id, lease_id, ttl=DEFAULT_TTL) -> bool:
+    """Extend a live lease. False means the task was cancelled, finished or lost."""
+    expires = time.time() + float(ttl)
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET lease_expires=?, updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND lease_id=? AND status='RUNNING'
+        """, (expires, task_id, lease_id))
+        return cur.rowcount == 1
+
+
+def complete(task_id, lease_id, *, result="", content_ids=None) -> bool:
+    """RUNNING → DONE. Only the lease holder may write."""
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET status='DONE', result=?, content_ids=COALESCE(?, content_ids),
+                   error=NULL, lease_id=NULL, lease_expires=NULL,
+                   updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND lease_id=? AND status='RUNNING'
+        """, (result or "", content_ids, task_id, lease_id))
+        if cur.rowcount:
+            _event(conn, task_id, "DONE", result or None)
+        return cur.rowcount == 1
+
+
+def fail(task_id, lease_id, error) -> bool:
+    """RUNNING → FAILED with the error preserved."""
+    message = str(error or "")[:3000]
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET status='FAILED', error=?, lease_id=NULL, lease_expires=NULL,
+                   updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND lease_id=? AND status='RUNNING'
+        """, (message, task_id, lease_id))
+        if cur.rowcount:
+            _event(conn, task_id, "FAILED", message)
+        return cur.rowcount == 1
+
+
+def park(task_id, reason) -> bool:
+    """FAILED without a lease: duplicate ID, ambiguous row, missing row."""
+    message = str(reason or "")[:3000]
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET status='FAILED', result=?, error=?, lease_id=NULL,
+                   lease_expires=NULL, updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND status NOT IN ('DONE', 'FAILED', 'CANCELLED', 'SUPERSEDED')
+        """, (message, message, task_id))
+        if cur.rowcount:
+            _event(conn, task_id, "FAILED", message)
+        return cur.rowcount == 1
+
+
+def cancel(task_id) -> bool:
+    """Stop a task between files. Completed files are kept."""
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET status='CANCELLED', lease_id=NULL, lease_expires=NULL,
+                   updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND status IN ('RECEIVED', 'QUEUED', 'RUNNING')
+        """, (task_id,))
+        if cur.rowcount:
+            _event(conn, task_id, "CANCELLED")
+        return cur.rowcount == 1
+
+
+def supersede(task_id, reason="source URL changed") -> bool:
+    """Close a task whose row now points at a different URL. Nothing is deleted."""
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET status='SUPERSEDED', lease_id=NULL, lease_expires=NULL,
+                   error=?, updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND status NOT IN ('DONE', 'FAILED', 'CANCELLED', 'SUPERSEDED')
+        """, (str(reason)[:3000], task_id))
+        if cur.rowcount:
+            _event(conn, task_id, "SUPERSEDED", reason)
+        return cur.rowcount == 1
+
+
+def reap_expired(now=None, max_attempts=MAX_ATTEMPTS) -> list[str]:
+    """Requeue tasks whose lease expired; fail them after ``max_attempts``."""
+    now = time.time() if now is None else float(now)
+    reaped = []
+    with _tx() as conn:
+        rows = conn.execute("""
+            SELECT * FROM inbox_tasks
+             WHERE status='RUNNING' AND lease_expires IS NOT NULL AND lease_expires < ?
+             ORDER BY created_at, rowid
+        """, (now,)).fetchall()
+        for row in rows:
+            task_id = row["task_id"]
+            _event(conn, task_id, "STALLED", f"lease expired after attempt {row['attempt']}")
+            if int(row["attempt"] or 0) >= int(max_attempts):
+                conn.execute("""
+                    UPDATE inbox_tasks
+                       SET status='FAILED', error='Lease expired after repeated attempts',
+                           lease_id=NULL, lease_expires=NULL, updated_at=CURRENT_TIMESTAMP
+                     WHERE task_id=? AND status='RUNNING'
+                """, (task_id,))
+                _event(conn, task_id, "FAILED", "lease expired after repeated attempts")
+            else:
+                conn.execute("""
+                    UPDATE inbox_tasks
+                       SET status='QUEUED', lease_id=NULL, lease_expires=NULL,
+                           updated_at=CURRENT_TIMESTAMP
+                     WHERE task_id=? AND status='RUNNING'
+                """, (task_id,))
+                _event(conn, task_id, "QUEUED", "requeued after stalled lease")
+            reaped.append(task_id)
+    return reaped
+
+
+def get_task(task_id):
+    with _tx() as conn:
+        return _row(conn, task_id)
+
+
+def list_tasks(status=None, limit=200):
+    with _tx() as conn:
+        if status is None:
+            rows = conn.execute(
+                "SELECT * FROM inbox_tasks ORDER BY created_at, rowid LIMIT ?", (int(limit),)
+            )
+        elif isinstance(status, str):
+            rows = conn.execute(
+                "SELECT * FROM inbox_tasks WHERE status=? ORDER BY created_at, rowid LIMIT ?",
+                (status, int(limit)),
+            )
+        else:
+            placeholders = ",".join("?" for _ in status)
+            rows = conn.execute(
+                f"SELECT * FROM inbox_tasks WHERE status IN ({placeholders}) ORDER BY created_at, rowid LIMIT ?",
+                (*status, int(limit)),
+            )
+        return [dict(r) for r in rows]
+
+
+def events(task_id):
+    with _tx() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM task_events WHERE task_id=? ORDER BY id", (task_id,)
+        )]
