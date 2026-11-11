@@ -8,32 +8,29 @@ from pathlib import Path
 from collections import defaultdict
 
 from creator_identity import owner_of, coauthor_names
+import config
 import inbox_layout
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 CLIENT_FILE = DATA / "google_oauth_client.json"
 TOKEN_FILE = DATA / "google_token.json"
-CONFIG_FILE = Path(__file__).resolve().parent / "data" / "config.json"
+_ACTIVE_SPREADSHEET = None
 
 
-def load_spreadsheet_id() -> str:
-    """Your spreadsheet's ID, from ``CONTENTFORGE_SPREADSHEET_ID`` or ``data/config.json``.
+def spreadsheet_id() -> str:
+    """The configured spreadsheet (``config.py``), read on every call.
 
-    It is never kept in the code: ``data/`` is Git-ignored, so a clone of the
-    repository carries no one's spreadsheet.
+    Switching to another spreadsheet in Settings drops the read cache and
+    the INBOX schema check, so nothing from the previous sheet is reused.
     """
-    import os
-    value = os.environ.get("CONTENTFORGE_SPREADSHEET_ID", "").strip()
-    if value:
-        return value
-    try:
-        return str(json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("spreadsheet_id") or "").strip()
-    except (OSError, ValueError, AttributeError):
-        return ""
-
-
-SPREADSHEET_ID = load_spreadsheet_id()
+    global _ACTIVE_SPREADSHEET, _SCHEMA_READY
+    current = config.spreadsheet_id()
+    if current != _ACTIVE_SPREADSHEET:
+        _ACTIVE_SPREADSHEET = current
+        _SCHEMA_READY = False
+        _READ_CACHE.clear()
+    return current
 MASTER_TAB = "ALL CONTENT"
 INBOX_TAB = "INBOX"
 CONTROL_TAB = "CONTROL"
@@ -80,7 +77,7 @@ def _cached_values(range_name, ttl=5):
         return cached[1]
     service = _service()
     result = _execute_with_backoff(service.spreadsheets().values().get(
-        spreadsheetId=SPREADSHEET_ID, range=range_name
+        spreadsheetId=spreadsheet_id(), range=range_name
     ))
     values = result.get("values", [])
     _READ_CACHE[range_name] = (now, values)
@@ -255,10 +252,10 @@ def _service():
     except ImportError as exc:
         raise RuntimeError("Google Sheets packages are missing. Run: pip install -r requirements.txt") from exc
     DATA.mkdir(parents=True, exist_ok=True)
-    if not SPREADSHEET_ID:
+    if not spreadsheet_id():
         raise RuntimeError(
-            f'No spreadsheet configured. Put {{"spreadsheet_id": "<the ID from your sheet URL>"}} in {CONFIG_FILE} '
-            "or set CONTENTFORGE_SPREADSHEET_ID."
+            "No Google spreadsheet is configured. Paste your sheet's link into "
+            "Settings → Google Sheets, or set CONTENTFORGE_SPREADSHEET_ID."
         )
     if not CLIENT_FILE.exists():
         raise RuntimeError(f"OAuth client JSON not found. Place the downloaded file at: {CLIENT_FILE}")
@@ -289,7 +286,7 @@ def _service():
 
 
 def _sheet_map(service):
-    result = service.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
+    result = service.spreadsheets().get(spreadsheetId=spreadsheet_id()).execute()
     return {s["properties"]["title"]: s["properties"]["sheetId"] for s in result.get("sheets", [])}
 
 
@@ -301,11 +298,11 @@ def _safe_title(value):
 def _ensure_tab(service, tabs, title):
     if title in tabs: return tabs[title]
     body = {"requests": [{"addSheet": {"properties": {"title": title}}}]}
-    response = service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body=body).execute()
+    response = service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id(), body=body).execute()
     sid = response["replies"][0]["addSheet"]["properties"]["sheetId"]
     tabs[title] = sid
     service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:V1",
+        spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1:V1",
         valueInputOption="RAW", body={"values": [HEADERS]}
     ).execute()
     return sid
@@ -343,13 +340,13 @@ def _row_changed(old_row, new_row) -> bool:
 
 def _sync_tab(service, title, rows):
     # ContentForge-owned rows are upserted by Content ID; stale IDs are removed after local deletion.
-    got = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:V").execute()
+    got = service.spreadsheets().values().get(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A:V").execute()
     existing = got.get("values", [])
     if not existing:
-        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:V1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
+        service.spreadsheets().values().update(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1:V1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
         existing = [HEADERS]
     elif existing[0][:len(HEADERS)] != HEADERS:
-        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:V1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
+        service.spreadsheets().values().update(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1:V1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
     id_to_row = {}
     for idx, row in enumerate(existing[1:], start=2):
         if row and row[0]: id_to_row[str(row[0])] = idx
@@ -366,23 +363,23 @@ def _sync_tab(service, title, rows):
         else:
             appends.append(row)
     if updates:
-        service.spreadsheets().values().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"valueInputOption": "RAW", "data": updates}).execute()
+        service.spreadsheets().values().batchUpdate(spreadsheetId=spreadsheet_id(), body={"valueInputOption": "RAW", "data": updates}).execute()
     if appends:
-        service.spreadsheets().values().append(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:V", valueInputOption="RAW", insertDataOption="INSERT_ROWS", body={"values": appends}).execute()
+        service.spreadsheets().values().append(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A:V", valueInputOption="RAW", insertDataOption="INSERT_ROWS", body={"values": appends}).execute()
     # Remove rows whose Content IDs no longer exist locally. Delete bottom-up to preserve row indexes.
     local_ids = {str(row[0]) for row in rows}
     stale_rows = [idx for cid, idx in id_to_row.items() if cid not in local_ids]
     if stale_rows:
         sid = _sheet_map(service).get(title)
         requests = [{"deleteDimension": {"range": {"sheetId": sid, "dimension": "ROWS", "startIndex": idx-1, "endIndex": idx}}} for idx in sorted(stale_rows, reverse=True)]
-        service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": requests}).execute()
+        service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id(), body={"requests": requests}).execute()
     return len(updates), len(appends)
 
 
 def _ensure_values_tab(service, title, headers, defaults=None):
     tabs = _sheet_map(service)
     _ensure_tab(service, tabs, title)
-    got = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:Z200").execute().get("values", [])
+    got = service.spreadsheets().values().get(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1:Z200").execute().get("values", [])
     if title == INBOX_TAB:
         # Migrate the original six-column layout without losing submitted URLs or IDs.
         if got and got[0][:6] == ["Source URL", "Platform", "Status", "Result", "Content IDs", "Submitted At"]:
@@ -393,17 +390,17 @@ def _ensure_values_tab(service, title, headers, defaults=None):
                 command = "DISCOVER" if old_status in {"READY", "DISCOVER"} else (old_status if old_status in {"DOWNLOAD", "CANCEL", "RETRY"} else "")
                 status = "NEW" if command == "DISCOVER" else ("IMPORTED" if old_status == "IMPORTED" else old_status)
                 migrated.append([old[0], old[1], command, status, old[3], old[4], old[5], ""])
-            service.spreadsheets().values().clear(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:Z", body={}).execute()
-            service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1", valueInputOption="RAW", body={"values": migrated}).execute()
+            service.spreadsheets().values().clear(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A:Z", body={}).execute()
+            service.spreadsheets().values().update(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1", valueInputOption="RAW", body={"values": migrated}).execute()
             got = migrated
         elif not got or got[0][:len(headers)] != headers:
-            service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1", valueInputOption="RAW", body={"values": [headers]}).execute()
+            service.spreadsheets().values().update(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1", valueInputOption="RAW", body={"values": [headers]}).execute()
     elif not got or got[0][:len(headers)] != headers:
-        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1", valueInputOption="RAW", body={"values": [headers]}).execute()
+        service.spreadsheets().values().update(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1", valueInputOption="RAW", body={"values": [headers]}).execute()
         got = [headers]
     if defaults and len(got) <= 1:
         rows = [[k, v, ""] for k, v in defaults.items()]
-        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A2", valueInputOption="RAW", body={"values": rows}).execute()
+        service.spreadsheets().values().update(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A2", valueInputOption="RAW", body={"values": rows}).execute()
     return service
 
 
@@ -474,7 +471,7 @@ def _ensure_remote_panels(service):
     else:
         values = defaults
     service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=panel,
+        spreadsheetId=spreadsheet_id(), range=panel,
         valueInputOption="USER_ENTERED", body={"values": values}
     ).execute()
     help_rows = [
@@ -489,7 +486,7 @@ def _ensure_remote_panels(service):
         ["Column I (Task ID) is filled in by ContentForge. Do not edit it; clear it to re-issue a row."],
     ]
     service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!{inbox_layout.col(base + 4)}1",
+        spreadsheetId=spreadsheet_id(), range=f"'{INBOX_TAB}'!{inbox_layout.col(base + 4)}1",
         valueInputOption="RAW", body={"values": help_rows}
     ).execute()
     sid = _sheet_map(service).get(INBOX_TAB)
@@ -513,7 +510,7 @@ def _ensure_remote_panels(service):
                 "range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 8, "endColumnIndex": 9},
                 "rows": [{"values": [{"userEnteredValue": {"stringValue": inbox_layout.TASK_ID_HEADER}}]}],
                 "fields": "userEnteredValue"}})
-        service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": requests}).execute()
+        service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id(), body={"requests": requests}).execute()
 
 
 def migrate_inbox_layout(tab=None, dry_run=False, service=None):
@@ -526,7 +523,7 @@ def migrate_inbox_layout(tab=None, dry_run=False, service=None):
     service = service or _service()
     def read():
         return service.spreadsheets().values().get(
-            spreadsheetId=SPREADSHEET_ID, range=f"'{tab}'!A:O").execute().get("values", [])
+            spreadsheetId=spreadsheet_id(), range=f"'{tab}'!A:O").execute().get("values", [])
     before = read()
     layout, reason = inbox_layout.classify(before)
     report = {"tab": tab, "layout": layout, "reason": reason, "rows": max(0, len(before) - 1), "written": False}
@@ -544,7 +541,7 @@ def migrate_inbox_layout(tab=None, dry_run=False, service=None):
         report["status"] = f"aborted: tab {tab!r} not found"
         return report
     service.spreadsheets().batchUpdate(
-        spreadsheetId=SPREADSHEET_ID, body={"requests": inbox_layout.migration_requests(sid)}
+        spreadsheetId=spreadsheet_id(), body={"requests": inbox_layout.migration_requests(sid)}
     ).execute()
     report["written"] = True
     _invalidate_reads()
@@ -586,13 +583,13 @@ def _now_iso():
 def _inbox_grid(service):
     """A fresh read of INBOX A:I, every row padded to nine cells."""
     got = service.spreadsheets().values().get(
-        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!A:I").execute().get("values", [])
+        spreadsheetId=spreadsheet_id(), range=f"'{INBOX_TAB}'!A:I").execute().get("values", [])
     return [[str(c) for c in r] + [""] * (9 - len(r)) for r in got]
 
 
 def _inbox_row(service, row_number):
     got = service.spreadsheets().values().get(
-        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!A{row_number}:I{row_number}").execute().get("values", [])
+        spreadsheetId=spreadsheet_id(), range=f"'{INBOX_TAB}'!A{row_number}:I{row_number}").execute().get("values", [])
     cells = [str(c) for c in got[0]] if got else []
     return cells + [""] * (9 - len(cells))
 
@@ -612,7 +609,7 @@ def _put_back(service, row_number, first, width, before, occupant) -> bool:
     if occupant[first:first + width] == matches[0][first:first + width]:
         return True  # the write did not land on this row; nothing to undo
     _execute_with_backoff(service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID,
+        spreadsheetId=spreadsheet_id(),
         range=f"'{INBOX_TAB}'!{inbox_layout.col(first)}{row_number}:{inbox_layout.col(first + width - 1)}{row_number}",
         valueInputOption="RAW", body={"values": [matches[0][first:first + width]]}))
     return True
@@ -642,7 +639,7 @@ def guarded_inbox_write(locate, build, first_col, belongs, attempts=3):
             return UNCHANGED
         last = first_col + len(values) - 1
         _execute_with_backoff(service.spreadsheets().values().update(
-            spreadsheetId=SPREADSHEET_ID,
+            spreadsheetId=spreadsheet_id(),
             range=f"'{INBOX_TAB}'!{inbox_layout.col(first_col)}{row_number}:{inbox_layout.col(last)}{row_number}",
             valueInputOption="RAW", body={"values": [values]}))
         _invalidate_reads()
@@ -741,7 +738,7 @@ def set_control_status(status, message=""):
     stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     # One write for the three contiguous cells instead of three round trips.
     _execute_with_backoff(service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=_panel_range((6, 8), 1),
+        spreadsheetId=spreadsheet_id(), range=_panel_range((6, 8), 1),
         valueInputOption="RAW",
         body={"values": [[str(status)], [str(message)[:500]], [stamp]]}))
     _invalidate_reads(_panel_range((5, 8), 0, 1))
@@ -770,7 +767,7 @@ def get_delete_requests():
 
 def mark_delete_request(row_number, status="DELETE CANCELLED"):
     service = _service()
-    _execute_with_backoff(service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{MASTER_TAB}'!S{row_number}", valueInputOption="RAW", body={"values": [[status]]}))
+    _execute_with_backoff(service.spreadsheets().values().update(spreadsheetId=spreadsheet_id(), range=f"'{MASTER_TAB}'!S{row_number}", valueInputOption="RAW", body={"values": [[status]]}))
     _invalidate_reads(f"'{MASTER_TAB}'!A:S")
 
 
@@ -783,7 +780,7 @@ def _contentforge_tabs(service, titles):
     if not titles:
         return []
     got = service.spreadsheets().values().batchGet(
-        spreadsheetId=SPREADSHEET_ID, ranges=[f"'{t}'!A1:V1" for t in titles]).execute()
+        spreadsheetId=spreadsheet_id(), ranges=[f"'{t}'!A1:V1" for t in titles]).execute()
     ours = []
     for title, value_range in zip(titles, got.get("valueRanges", []), strict=False):
         header = (value_range.get("values") or [[]])[0]
@@ -805,10 +802,10 @@ def sync_catalogue(assets, only_content_ids=None):
     service = _service()
     tabs = _sheet_map(service)
     if MASTER_TAB not in tabs and "Sheet1" in tabs:
-        first_values = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range="'Sheet1'!A:Z").execute().get("values", [])
+        first_values = service.spreadsheets().values().get(spreadsheetId=spreadsheet_id(), range="'Sheet1'!A:Z").execute().get("values", [])
         if not first_values:
             sid = tabs.pop("Sheet1")
-            service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": [{"updateSheetProperties": {"properties": {"sheetId": sid, "title": MASTER_TAB}, "fields": "title"}}]}).execute()
+            service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id(), body={"requests": [{"updateSheetProperties": {"properties": {"sheetId": sid, "title": MASTER_TAB}, "fields": "title"}}]}).execute()
             tabs[MASTER_TAB] = sid
     _ensure_tab(service, tabs, MASTER_TAB)
     ensure_inbox(service)
@@ -838,6 +835,6 @@ def sync_catalogue(assets, only_content_ids=None):
     if stale_creator_tabs:
         requests = [{"deleteSheet": {"sheetId": tabs[title]}} for title in stale_creator_tabs]
         service.spreadsheets().batchUpdate(
-            spreadsheetId=SPREADSHEET_ID, body={"requests": requests}
+            spreadsheetId=spreadsheet_id(), body={"requests": requests}
         ).execute()
     return {"master_updated": master_result[0], "master_added": master_result[1], **{f"creator_{k}":v for k,v in creator_result.items()}, "total": len(all_rows)}

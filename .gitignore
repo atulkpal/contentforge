@@ -1,5 +1,6 @@
 # ---- local data, secrets and media (never published) ----
-data/
+data/*
+!data/config.example.json
 downloads/
 logs/
 backups/

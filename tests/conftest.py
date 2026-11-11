@@ -26,3 +26,15 @@ def _isolate_instagram_browser(tmp_path, monkeypatch):
 
     monkeypatch.setattr(instagram, "start_browser_session", refuse)
     return browser_dir
+
+
+@pytest.fixture(autouse=True)
+def _isolate_config(tmp_path, monkeypatch):
+    """No test reads or writes the real data/config.json."""
+    import config
+
+    monkeypatch.setattr(config, "CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.delenv("CONTENTFORGE_SPREADSHEET_ID", raising=False)
+    config._cache.update(stamp=None, values={})
+    yield
+    config._cache.update(stamp=None, values={})

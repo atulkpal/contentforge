@@ -30,7 +30,8 @@ from core.acquisition import (
     reconcile_downloaded_creators,
 )
 from instagram_bridge import start_bridge, read_inbox, clear_inbox
-from sheets_sync import (CLIENT_FILE, TOKEN_FILE, SPREADSHEET_ID, _content_id, _metadata)
+import config
+from sheets_sync import (CLIENT_FILE, TOKEN_FILE, _content_id, _metadata)
 
 ROOT = Path(__file__).resolve().parent
 DOWNLOAD_ROOT = ROOT / "downloads"
@@ -117,6 +118,8 @@ def operations_panel():
         st.caption(f"Last error: {str(beat['last_error'])[:300]}")
     if not online:
         st.caption("Queued work waits until the worker starts. The logon task or run_contentforge.bat starts it automatically.")
+    if not (TOKEN_FILE.exists() and config.spreadsheet_id()):
+        st.caption("Google Sheets is not set up, so the phone INBOX is off. Everything else works; set it up in Settings when you want it.")
     left, right = st.columns(2)
     if online:
         if left.button("Restart worker", key="ops_restart", use_container_width=True,
@@ -908,6 +911,13 @@ elif page == "Add content":
         st.markdown('<div class="panel panel-blue"><div class="section-kicker">01 / INSTAGRAM</div><h3>Bring your browser along.</h3><p>Use your existing Chrome login. ContentForge imports links collected by its local extension.</p></div>', unsafe_allow_html=True)
         if bridge_ok:
             st.success("Chrome bridge connected · 127.0.0.1:8765")
+            with st.expander("Bridge token for the extension"):
+                st.caption("The extension must send this token, so no other extension or program can write links or cookies into ContentForge. Paste it once into the extension's popup.")
+                st.code(config.bridge_token(), language=None)
+                if st.button("Generate a new token", key="regen_bridge_token"):
+                    config.regenerate_bridge_token()
+                    st.toast("New token generated. Paste it into the extension again.")
+                    st.rerun()
         else:
             st.error("Chrome bridge unavailable. Restart ContentForge and check port 8765.")
         st.markdown("**Collect in Chrome**")
@@ -946,12 +956,35 @@ elif page == "Settings":
     st.code(f"Database: {ROOT / 'data' / 'contentforge.db'}\nDownloads: {DOWNLOAD_ROOT}\nLogs: {ROOT / 'logs'}")
     st.markdown('<div class="panel"><div class="section-kicker">ENGINE ROOM</div><p><b>Instagram</b> · Chrome extension collects visible links; gallery-dl handles media downloads.</p><p><b>YouTube</b> · yt-dlp discovers and downloads accessible videos.</p><p><b>Catalogue</b> · SQLite stores asset metadata, queue status and local file paths.</p></div>', unsafe_allow_html=True)
     st.markdown("### GOOGLE SHEETS · MASTER CATALOGUE")
-    st.caption("SQLite remains the local source of truth. This action mirrors all catalogue records (including queued and failed items) into your shared spreadsheet; it does not move or delete media.")
-    st.code(f"OAuth client JSON: {CLIENT_FILE}\nLocal token: {TOKEN_FILE}\nSpreadsheet ID: {SPREADSHEET_ID}")
-    if TOKEN_FILE.exists():
-        st.success("Google authorization token found on this PC.")
-    else:
-        st.info("Google authorization has not been completed on this PC yet.")
+    st.caption("SQLite remains the local source of truth. The spreadsheet is a mirror of the catalogue and the remote INBOX; ContentForge never moves or deletes media because of it.")
+    current_sheet = config.spreadsheet_id()
+    setup_steps = [
+        ("OAuth client file", CLIENT_FILE.exists(), f"Download it from Google Cloud and save it as {CLIENT_FILE}"),
+        ("Spreadsheet", bool(current_sheet), "Paste your sheet's link below"),
+        ("Google sign-in", TOKEN_FILE.exists(), "Press Connect Google account"),
+    ]
+    st.markdown(" · ".join(f"{'✅' if ok else '⬜'} {name}" for name, ok, _ in setup_steps))
+    missing = [hint for _, ok, hint in setup_steps if not ok]
+    if missing:
+        st.info("Google Sheets is optional. To use the phone INBOX: " + "; then ".join(missing) + ".")
+    with st.form("spreadsheet_form", clear_on_submit=False):
+        sheet_input = st.text_input(
+            "SPREADSHEET LINK OR ID", value=current_sheet,
+            placeholder="https://docs.google.com/spreadsheets/d/…/edit",
+            help="Saved in data/config.json on this PC only. The worker switches to it on its next pass.",
+        )
+        if st.form_submit_button("Save spreadsheet", use_container_width=True):
+            parsed = config.parse_spreadsheet_id(sheet_input)
+            if not parsed:
+                st.error("That is not a Google Sheets link or ID. Copy the address of your sheet from the browser.")
+            elif parsed == current_sheet:
+                st.caption("Already using that spreadsheet.")
+            else:
+                config.save(spreadsheet_id=parsed)
+                if TOKEN_FILE.exists():
+                    worker_requests.request_full_sync("spreadsheet changed")
+                st.success("Saved. The worker uses the new spreadsheet from its next pass.")
+                st.rerun()
     if not TOKEN_FILE.exists():
         # The one Google call the UI still makes: the first sign-in, started by you.
         if st.button("Connect Google account", type="primary", use_container_width=True):

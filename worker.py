@@ -197,9 +197,9 @@ class Worker:
                  scan_poll=SCAN_POLL):
         self.poll_interval = float(poll_interval)
         self.dry_run = bool(dry_run)
-        self.remote_enabled = (
-            sheets_sync.TOKEN_FILE.exists() if remote_enabled is None else bool(remote_enabled)
-        )
+        # None means "follow the configuration": checked on every pass, so
+        # connecting Google or choosing a spreadsheet needs no restart.
+        self._remote_override = None if remote_enabled is None else bool(remote_enabled)
         self.worker_id = f"worker-{os.getpid()}"
         self.lock = WorkerLock(lock_path)
         self.heartbeat_path = Path(heartbeat_path)
@@ -221,6 +221,16 @@ class Worker:
         self._published = None
         self.scan_timeout = float(scan_timeout)
         self.scan_poll = float(scan_poll)
+
+    @property
+    def remote_enabled(self) -> bool:
+        if self._remote_override is not None:
+            return self._remote_override
+        return sheets_sync.TOKEN_FILE.exists() and bool(sheets_sync.spreadsheet_id())
+
+    @remote_enabled.setter
+    def remote_enabled(self, value) -> None:
+        self._remote_override = None if value is None else bool(value)
 
     # -- lifecycle ----------------------------------------------------------
 
