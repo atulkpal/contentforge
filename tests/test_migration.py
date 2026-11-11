@@ -205,11 +205,19 @@ def test_live_database_copy_migrates_cleanly(tmp_path, monkeypatch):
         before_rows = conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
         before_digest = digest(conn)
         in_progress = conn.execute("SELECT COUNT(*) FROM assets WHERE status='In Progress'").fetchone()[0]
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(assets)")}
+        owned_before = (
+            conn.execute("SELECT COUNT(*) FROM assets WHERE requested_creator IS NOT NULL").fetchone()[0]
+            if "requested_creator" in columns else 0
+        )
     database.initialize()
     with sqlite3.connect(copy) as conn:
         assert conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == before_rows
         assert digest(conn) == before_digest
-        assert conn.execute("SELECT COUNT(*) FROM assets WHERE requested_creator IS NOT NULL").fetchone()[0] == 0
+        # Migration never backfills ownership; only real imports set it.
+        assert conn.execute(
+            "SELECT COUNT(*) FROM assets WHERE requested_creator IS NOT NULL"
+        ).fetchone()[0] == owned_before
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     if in_progress == 0:
         with sqlite3.connect(copy) as conn:

@@ -130,6 +130,42 @@ def _text(value):
     return str(value)
 
 
+_SIDECAR_INDEX = {}
+
+
+def _sidecar_index(folder):
+    """``{post shortcode: [(sidecar path, is_video), ...]}`` for one folder.
+
+    Built once per folder and reused until the folder changes. Parsing every
+    sidecar for every asset was quadratic: ~50,000 reads and 97 s for the
+    222-item creator_e folder on 2026-11-12.
+    """
+    try:
+        stamp = folder.stat().st_mtime_ns
+    except OSError:
+        return {}
+    key = str(folder).casefold()
+    cached = _SIDECAR_INDEX.get(key)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    index = {}
+    for side_path in folder.glob("*.json"):
+        try:
+            side = json.loads(side_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(side, dict):
+            continue
+        side_post = str(side.get("post_shortcode") or side.get("sidecar_shortcode") or side.get("shortcode") or "")
+        if not side_post:
+            continue
+        ext = str(side.get("extension") or side_path.name.rsplit(".", 2)[-2].split(".")[-1]).lower()
+        is_video = bool(side.get("video_url")) or ext in {"mp4", "mov", "webm", "m4v"}
+        index.setdefault(side_post, []).append((side_path, is_video))
+    _SIDECAR_INDEX[key] = (stamp, index)
+    return index
+
+
 def _carousel_details(asset, meta):
     """Return post-level media type/count and number of locally downloaded children."""
     platform = str(asset.get("platform") or "").lower()
@@ -144,17 +180,7 @@ def _carousel_details(asset, meta):
     mixed = False
     folder = Path(asset.get("file_path") or "").parent
     if folder.is_dir() and shortcode:
-        for side_path in folder.glob("*.json"):
-            try:
-                side = json.loads(side_path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            side_post = str(side.get("post_shortcode") or side.get("sidecar_shortcode") or side.get("shortcode") or "")
-            if side_post != shortcode:
-                continue
-            ext = str(side.get("extension") or side_path.name.rsplit(".", 2)[-2].split(".")[-1]).lower()
-            is_video = bool(side.get("video_url")) or ext in {"mp4", "mov", "webm", "m4v"}
-            media_files.append((side_path, is_video))
+        media_files = list(_sidecar_index(folder).get(shortcode, []))
         if media_files:
             mixed = any(v for _, v in media_files) and any(not v for _, v in media_files)
     downloaded = 0
@@ -217,7 +243,16 @@ def _service():
         try: creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), scopes)
         except Exception: creds = None
     if creds and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except Exception:
+            # A revoked or expired refresh token cannot be renewed; keep the
+            # old file for reference and fall through to a fresh sign-in.
+            try:
+                TOKEN_FILE.replace(TOKEN_FILE.with_name(TOKEN_FILE.stem + ".revoked.json"))
+            except OSError:
+                pass
+            creds = None
     if not creds or not creds.valid:
         flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_FILE), scopes)
         creds = flow.run_local_server(host="localhost", port=0, open_browser=True, prompt="consent")
@@ -251,6 +286,36 @@ def _ensure_tab(service, tabs, title):
     return sid
 
 
+LAST_SYNCED_COL = HEADERS.index("Last Synced")
+
+
+def _row_changed(old_row, new_row) -> bool:
+    """Compare as the Sheet shows it, ignoring the Last Synced stamp.
+
+    The API trims trailing empty cells and returns text, so both sides are
+    padded and stringified. Rewriting unchanged rows sent the whole library on
+    every sync (100 s for 776 rows on 2026-11-12).
+    """
+    width = max(len(old_row), len(new_row))
+    for col in range(width):
+        if col == LAST_SYNCED_COL:
+            continue
+        old = old_row[col] if col < len(old_row) else ""
+        new = new_row[col] if col < len(new_row) else ""
+        old_text = str("" if old is None else old)
+        new_text = str("" if new is None else new)
+        if old_text == new_text:
+            continue
+        # The Sheet shows 82.0 as "82": equal numbers are not a change.
+        try:
+            if float(old_text.replace(",", "")) == float(new_text):
+                continue
+        except ValueError:
+            pass
+        return True
+    return False
+
+
 def _sync_tab(service, title, rows):
     # ContentForge-owned rows are upserted by Content ID; stale IDs are removed after local deletion.
     got = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:V").execute()
@@ -270,6 +335,8 @@ def _sync_tab(service, title, rows):
             old_row = existing[id_to_row[row_id]-1]
             if len(old_row) > 18 and not row[18]:
                 row[18] = old_row[18]
+            if not _row_changed(old_row, row):
+                continue
             updates.append({"range": f"'{title}'!A{id_to_row[row_id]}:V{id_to_row[row_id]}", "values": [row]})
         else:
             appends.append(row)
@@ -498,8 +565,16 @@ def mark_delete_request(row_number, status="DELETE CANCELLED"):
     _invalidate_reads(f"'{MASTER_TAB}'!A:S")
 
 
-def sync_catalogue(assets):
-    """Sync all local catalogue records to ALL CONTENT and creator tabs."""
+def sync_catalogue(assets, only_content_ids=None):
+    """Sync local catalogue records to ALL CONTENT and the creator tabs.
+
+    With ``only_content_ids`` the master tab is still upserted in full (one
+    read, changed rows only), but only the creator tabs that hold one of those
+    Content IDs are rewritten and no tab is deleted. A full sync rewrites every
+    creator tab, which takes minutes on a large library.
+    """
+    partial = only_content_ids is not None
+    wanted_ids = {str(value).strip() for value in (only_content_ids or []) if str(value).strip()}
     service = _service()
     tabs = _sheet_map(service)
     if MASTER_TAB not in tabs and "Sheet1" in tabs:
@@ -521,13 +596,17 @@ def sync_catalogue(assets):
     active_creator_tabs = set()
     for (creator, platform), rows in rows_by_creator.items():
         title = creator if title_counts[creator.casefold()] == 1 else _safe_title(f"{creator} ({platform})")
-        active_creator_tabs.add(title); _ensure_tab(service, tabs, title)
+        active_creator_tabs.add(title)
+        if partial and not any(str(row[0]) in wanted_ids for row in rows):
+            continue
+        _ensure_tab(service, tabs, title)
         updated, added = _sync_tab(service, title, rows)
         creator_result["updated"] += updated; creator_result["added"] += added; creator_result["tabs"] += 1
     # Remove obsolete creator tabs while protecting all system tabs.
     protected = {MASTER_TAB, INBOX_TAB, CONTROL_TAB, SETTINGS_TAB, "Sheet1"}
-    stale_creator_tabs = [title for title in list(tabs)
-                          if title not in protected and title not in active_creator_tabs]
+    stale_creator_tabs = [] if partial else [
+        title for title in list(tabs)
+        if title not in protected and title not in active_creator_tabs]
     if stale_creator_tabs:
         requests = [{"deleteSheet": {"sheetId": tabs[title]}} for title in stale_creator_tabs]
         service.spreadsheets().batchUpdate(
