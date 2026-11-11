@@ -750,6 +750,24 @@ def mark_delete_request(row_number, status="DELETE CANCELLED"):
     _invalidate_reads(f"'{MASTER_TAB}'!A:S")
 
 
+def _contentforge_tabs(service, titles):
+    """The tabs among ``titles`` that ContentForge made: row 1 is the catalogue header.
+
+    A creator tab with no assets left is removed; a tab the user added for
+    their own notes never is, whatever it is called.
+    """
+    if not titles:
+        return []
+    got = service.spreadsheets().values().batchGet(
+        spreadsheetId=SPREADSHEET_ID, ranges=[f"'{t}'!A1:V1" for t in titles]).execute()
+    ours = []
+    for title, value_range in zip(titles, got.get("valueRanges", []), strict=False):
+        header = (value_range.get("values") or [[]])[0]
+        if header[:len(HEADERS)] == HEADERS:
+            ours.append(title)
+    return ours
+
+
 def sync_catalogue(assets, only_content_ids=None):
     """Sync local catalogue records to ALL CONTENT and the creator tabs.
 
@@ -789,9 +807,10 @@ def sync_catalogue(assets, only_content_ids=None):
         creator_result["updated"] += updated; creator_result["added"] += added; creator_result["tabs"] += 1
     # Remove obsolete creator tabs while protecting all system tabs.
     protected = {MASTER_TAB, INBOX_TAB, CONTROL_TAB, SETTINGS_TAB, "Sheet1"}
-    stale_creator_tabs = [] if partial else [
+    candidates = [] if partial else [
         title for title in list(tabs)
         if title not in protected and title not in active_creator_tabs]
+    stale_creator_tabs = _contentforge_tabs(service, candidates)
     if stale_creator_tabs:
         requests = [{"deleteSheet": {"sheetId": tabs[title]}} for title in stale_creator_tabs]
         service.spreadsheets().batchUpdate(

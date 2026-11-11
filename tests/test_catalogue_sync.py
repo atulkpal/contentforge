@@ -36,15 +36,32 @@ def sheet_calls(monkeypatch):
             )
             return {}
 
+    headers = {"gone": sheets_sync.HEADERS, "my notes": ["Idea", "Date"]}
+
+    class Got:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def execute(self):
+            return self.payload
+
+    class Values:
+        def batchGet(self, spreadsheetId, ranges):  # noqa: N802
+            titles = [r.split("'")[1] for r in ranges]
+            return Got({"valueRanges": [{"values": [headers[t]]} if headers.get(t) else {} for t in titles]})
+
     class Spreadsheets:
         def batchUpdate(self, spreadsheetId, body):  # noqa: N802 - Google API name
             return Batch(body)
+
+        def values(self):
+            return Values()
 
     class Service:
         def spreadsheets(self):
             return Spreadsheets()
 
-    tabs = {sheets_sync.MASTER_TAB: 0, sheets_sync.INBOX_TAB: 1, "alice": 2, "bob": 3, "gone": 4}
+    tabs = {sheets_sync.MASTER_TAB: 0, sheets_sync.INBOX_TAB: 1, "alice": 2, "bob": 3, "gone": 4, "my notes": 5, "empty": 6}
     monkeypatch.setattr(sheets_sync, "_service", lambda: Service())
     monkeypatch.setattr(sheets_sync, "_sheet_map", lambda service: dict(tabs))
     monkeypatch.setattr(sheets_sync, "_ensure_tab", lambda service, tabs, title: tabs.get(title, 99))
@@ -66,7 +83,7 @@ def test_a_full_sync_rewrites_every_creator_and_removes_stale_tabs(sheet_calls):
 
     titles = [title for title, _ in sheet_calls["synced"]]
     assert titles == [sheets_sync.MASTER_TAB, "alice", "bob"]
-    assert sheet_calls["deleted"] == [4], "the tab with no assets left is removed"
+    assert sheet_calls["deleted"] == [4], "only the emptied creator tab goes; the user's own tabs stay"
 
 
 def test_a_partial_sync_touches_only_the_changed_creator(sheet_calls):
