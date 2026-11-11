@@ -144,3 +144,44 @@ Profile scans run in a dedicated Chrome window with its own profile
 After the queue drains the worker updates `ALL CONTENT` and the tabs of the
 creators that changed, sending only rows whose values changed. It no longer
 rewrites every creator tab after every task.
+
+## Starting automatically at logon
+
+```
+powershell -ExecutionPolicy Bypass -File .\install_scheduled_task.ps1
+```
+
+This registers a per-user Scheduled Task, **ContentForge Worker**, and starts it.
+It runs `worker.py` with `pythonw.exe` (no console window) 30 seconds after you
+sign in, only while you are signed in, so the Instagram Chrome window can still
+appear on your desktop. No administrator rights are needed. If the worker
+crashes, Windows restarts it up to three times, a minute apart; on restart it
+marks the interrupted row `STALLED` and resumes it.
+
+Check it:
+
+```
+Get-ScheduledTask -TaskName "ContentForge Worker" | Get-ScheduledTaskInfo
+Get-Content logs\worker.log -Tail 20
+```
+
+`-NoStart` registers it without starting it now.
+
+### Uninstall
+
+```
+powershell -ExecutionPolicy Bypass -File .\install_scheduled_task.ps1 -Uninstall
+```
+
+This stops the worker and removes the task. Nothing in `data/`, `downloads/` or
+the Sheet is touched. You can also delete the task in Task Scheduler
+(`taskschd.msc`, Task Scheduler Library → ContentForge Worker).
+
+### With the launcher
+
+`run_contentforge.bat` starts a worker in a minimised console, then the UI.
+If the logon task already runs one, the launcher's copy sees the lock and exits;
+double-clicking the batch file twice is safe for the same reason.
+
+While a worker is running, the UI's old Sheet poller stays idle so the two never
+act on the same INBOX row.
