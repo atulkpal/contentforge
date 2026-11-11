@@ -1,94 +1,197 @@
 # Setup
 
-This covers the optional integrations. The base app runs without any of it.
+ContentForge runs on one Windows PC. The library, downloads and catalogue work
+on their own; Google Sheets (control from your phone) and the Chrome extension
+are optional and can be added later.
 
-## 1. Python environment
+Allow about 30 minutes for everything. Each part ends with a check so you know
+it worked before moving on. If something goes wrong, the message you see is in
+[`troubleshooting.md`](troubleshooting.md).
 
-```bat
-py -3 -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
+> **Rights first.** Only download content you are allowed to keep. A public post
+> is not a licence, and Instagram's terms restrict automated access. ContentForge
+> only reaches content your own signed-in account can already see; it does not
+> and will not get around logins, private accounts, paywalls or other access
+> controls. See [Rights and legal](#rights-and-legal).
+
+## 1. Install
+
+You need **Windows 10 or 11**, **Python 3.11 or newer** (from python.org, with
+"Add python.exe to PATH" ticked; 3.14 is what CI tests) and **Google Chrome**.
+
+1. Download or clone this repository, for example to `C:\Users\<you>\ContentForge`.
+2. Double-click **`setup_windows.bat`**. It creates a private Python environment
+   in `.venv`, installs the requirements and the Playwright browser driver, and
+   creates the `data`, `downloads` and `logs` folders. It takes a few minutes.
+3. Double-click **`run_contentforge.bat`**. A minimised "ContentForge Worker"
+   window and a browser tab at `http://localhost:8501` open.
+
+**Check:** the Overview page shows the System panel with **WORKER: ONLINE**,
+and a note that Google Sheets is not set up yet. That note is expected.
+
+The UI only listens on this PC (`localhost`). Other devices on your network
+cannot open it.
+
+## 2. Add your first content
+
+1. Open **Add content**.
+2. Paste a YouTube channel, playlist or video link under **YouTube**, choose how
+   many items to catalogue, and press **Discover YouTube content**.
+3. The Tasks table below shows the discovery; the background worker runs it.
+4. Open **Library** to see the items, and **Downloads** to download them.
+
+**Check:** the task reaches **Done**, and the items appear in the Library.
+
+You can close the browser tab at any time. Downloads carry on in the worker.
+
+## 3. Start the worker automatically (recommended)
+
+So that remote commands work without opening ContentForge, register the
+worker to start when you sign in to Windows. In the project folder, open
+PowerShell and run:
+
+```
+powershell -ExecutionPolicy Bypass -File .\install_scheduled_task.ps1
 ```
 
-`setup_windows.bat` does this for you. `run_contentforge.bat` starts the app inside the virtual environment.
+**Check:** it prints `Registered 'ContentForge Worker'`. After your next
+sign-in, Overview shows **WORKER: ONLINE** without starting anything.
 
-## 2. Chrome extension (manual Instagram collection)
+To remove it: the same command with `-Uninstall`. Details in
+[`operations.md`](operations.md#starting-automatically-at-logon).
 
-1. Open `chrome://extensions`.
-2. Enable **Developer mode**.
-3. Choose **Load unpacked** and select the `chrome_extension` folder in this project.
-4. Pin **ContentForge Instagram Collector** to the toolbar.
-5. Open an Instagram profile in the same Chrome window, scroll until the grid loads, then click the extension and press **Collect visible Instagram links**.
-6. In ContentForge, open **Add content** and press **Import Chrome links**.
+## 4. Google Sheets: control from your phone (optional)
 
-The extension posts to `http://127.0.0.1:8765`, which only listens while ContentForge is running. It also copies your Instagram session cookies into `data/instagram_session_cookies.txt` so the downloader can authenticate. That file is a credential.
+The spreadsheet gives you an **INBOX** you can edit from the Google Sheets app
+on your phone, and a mirror of your catalogue (`ALL CONTENT` plus one tab per
+creator). Your PC still does all the work; SQLite on the PC stays the source
+of truth.
 
-## 3. Dedicated Chrome profile (automatic profile discovery)
+### 4.1 Create a Google Cloud OAuth client (once)
 
-Automatic discovery uses its own Chrome profile at `data/instagram_browser_profile`, on debugging port 9222. It is deliberately separate from your daily profile.
+1. Go to <https://console.cloud.google.com/> and sign in with the Google account
+   that will own the spreadsheet.
+2. Create a project (any name, for example "ContentForge").
+3. **APIs & Services → Library**: search for **Google Sheets API** and press **Enable**.
+4. **APIs & Services → OAuth consent screen**: choose **External**, fill in an
+   app name and your email, and under **Test users** add your own Google
+   address. You do not need to publish the app.
+5. **APIs & Services → Credentials → Create credentials → OAuth client ID**,
+   application type **Desktop app**. Press **Download JSON**.
+6. Save the downloaded file as **`data\google_oauth_client.json`** in the project
+   folder. Do not leave it anywhere else in the project: it contains a secret.
 
-- First use opens a Chrome window and asks you to sign in to Instagram once.
-- Say signed in, later scans reuse the session.
-- Close that window when you are finished; it is reopened on demand.
-- `gallery-dl` and the worker both prefer the locally stored cookie file over reading your main browser.
+### 4.2 Create the spreadsheet
 
-If the worker cannot start, check `data/instagram_browser_worker.log` and confirm no other process is using port 9222.
+1. Create a new, empty Google Sheet with the same Google account.
+2. Copy its address from the browser, for example
+   `https://docs.google.com/spreadsheets/d/1AbC…xyz/edit`.
+3. In ContentForge, open **Settings**, paste the address into
+   **SPREADSHEET LINK OR ID** and press **Save spreadsheet**.
 
-## 4. Google Sheets remote control
+It is saved in `data\config.json` on this PC only (or set the environment
+variable `CONTENTFORGE_SPREADSHEET_ID`). The checklist on Settings now shows
+**✅ Spreadsheet**.
 
-### Create the credentials
+### 4.3 Sign in
 
-1. Open the [Google Cloud console](https://console.cloud.google.com/).
-2. Create a project, then enable the **Google Sheets API**.
-3. Configure the OAuth consent screen (External is fine; add yourself as a test user).
-4. Create credentials → OAuth client ID → **Desktop app**.
-5. Download the JSON and save it as `data/google_oauth_client.json`.
+1. In **Settings**, press **Connect Google account**.
+2. A Google sign-in page opens. Choose your account. Because the app is in
+   testing, Google shows "Google hasn't verified this app": press
+   **Continue**. Allow access to Google Sheets.
+3. The browser says the authentication flow has completed. Close it.
 
-### Create the spreadsheet
+**Check:** the checklist shows three ✅. Within a minute the worker creates the
+`INBOX` and `ALL CONTENT` tabs in your sheet. The token is kept in
+`data\google_token.json` and refreshed automatically; if Google ever revokes
+it, ContentForge asks you to sign in again.
 
-1. Create a spreadsheet and note its ID from the URL:
-   `https://docs.google.com/spreadsheets/d/<SPREADSHEET_ID>/edit`
-2. Make sure the Google account you will authorize has edit access.
+### 4.4 The INBOX
 
-### Point ContentForge at it
-
-Tell ContentForge which spreadsheet to use. Copy the ID from your sheet's URL (`https://docs.google.com/spreadsheets/d/<ID>/edit`) into `data/config.json`:
-
-```json
-{"spreadsheet_id": "<ID>"}
-```
-
-or set the environment variable `CONTENTFORGE_SPREADSHEET_ID`. `data/` is Git-ignored, so your ID never ends up in the repository.
-
-### Authorize
-
-Start the app, open **Settings**, and press **Connect Google account**. A browser window opens for the local OAuth flow. The token is written to `data/google_token.json` and refreshed automatically; if it is ever revoked, ContentForge asks you to sign in again.
-
-The sync creates:
-
-- `ALL CONTENT` — the full catalogue, 21 columns
-- one tab per creator
-- `INBOX` — A:H for commands, I for the Task ID (filled in by ContentForge), K:N for settings and control, O for help
-
-### Use the inbox
-
-1. Paste a URL into column A.
-2. Set column C to `DISCOVER`.
-3. Wait for `Status` to become `IMPORTED`.
-4. Set column C to `DOWNLOAD`.
-5. The row moves to `DOWNLOADING`, then `DOWNLOADED` or `FAILED`.
-
-`CANCEL` stops that row between files. `RETRY` requeues only its failed items. The global `RUN` / `PAUSE` / `STOP` cell and the batch size live in the panels to the right.
-
-The background worker reads the inbox every 15 seconds, so the UI does not need to be open. Install it to start at logon with `install_scheduled_task.ps1` (see `docs/operations.md`). Several rows can run at once; each gets only its own result, even if you sort the sheet meanwhile.
-
-## 5. Troubleshooting
-
-| Symptom | Check |
+| Column | What it is |
 |---|---|
-| `Chrome bridge unavailable` | Another process is using port 8765, or the app is not running. |
-| Extension collects nothing | Scroll the profile until thumbnails are visible; Instagram lazy-loads the grid. |
-| Profile scan never finishes | Sign in to Instagram in the dedicated Chrome window; check `data/instagram_browser_state.json`. |
-| `gallery-dl` errors | `gallery-dl --version` must be 1.32.19 or newer; Instagram changes break extractors regularly. |
-| Sheets sync fails with quota errors | Too many writes in a minute. Wait, then sync again. The catalogue mirror rewrites every tab. |
-| Downloads land under `Unknown Creator` | The sidecar JSON was missing. Re-download the item so metadata is written. |
+| A `Source URL` | Paste a link here |
+| C `Command` | `DISCOVER`, `DOWNLOAD`, `CANCEL` or `RETRY` |
+| D `Status`, E `Result`, F `Content IDs` | Filled in by ContentForge |
+| G `Submitted At`, H `Updated At` | Times |
+| I `Task ID` | Filled in by ContentForge. Do not edit it. Clear it to re-issue a row as new. |
+| K–N | Settings (**Batch Size**) and control (**Global Command**: `RUN`, `PAUSE`, `STOP`; **Worker Status**) |
+| O | Short help |
+
+**First DISCOVER from your phone:**
+
+1. Paste a link into column A of a new row.
+2. Set column C to **DISCOVER**.
+3. Within about 15 seconds `Status` becomes `QUEUED`, then `DISCOVERING`, then
+   **`IMPORTED`**, with the found items' IDs in `Content IDs`.
+4. Set column C to **DOWNLOAD**. `Status` moves to `DOWNLOADING`, then
+   `DOWNLOADED` (or `FAILED` with the reason in `Result`).
+
+`CANCEL` stops that row between files. `RETRY` requeues only its failed items.
+Several rows can run at once; each gets only its own result, even if you sort
+or reorder the sheet meanwhile. Large downloads go in batches of **Batch Size**.
+
+## 5. Instagram
+
+Instagram works two ways. Both use only what your own account can see.
+
+### 5.1 Automatic: profile DISCOVER through the dedicated Chrome
+
+A profile link (`https://www.instagram.com/<name>/`) with **DISCOVER** is
+scanned in a separate Chrome window with its own profile
+(`data\instagram_browser_profile`, debugging port 9222), never your everyday
+Chrome.
+
+1. The first profile DISCOVER opens that window. **Sign in to Instagram in it
+   once.** If the first scan failed because you were signed out, set the row to
+   DISCOVER again.
+2. Each scan brings in up to **Batch Size** new links; DISCOVER again for the
+   next batch.
+3. The window closes by itself a minute after the last scan. Closing it
+   yourself is safe.
+
+### 5.2 Manual: the Chrome extension
+
+For collecting from a page you are already looking at in your normal Chrome.
+
+1. Open `chrome://extensions`, enable **Developer mode**, press **Load unpacked**
+   and choose the **`chrome_extension`** folder. Pin **ContentForge Instagram
+   Collector**.
+2. In ContentForge, open **Add content → Bridge token for the extension** and
+   copy the token.
+3. Click the extension, open **Bridge token**, paste it and press **Save token**.
+4. Open an Instagram profile, scroll until the grid has loaded, click the
+   extension and press **Collect visible Instagram links**.
+5. In ContentForge, **Add content → Import Chrome links**.
+
+**Check:** the extension reports "Collected N links", and the import adds them
+to the Library.
+
+The extension also hands your Instagram session cookies to ContentForge
+(`data\instagram_session_cookies.txt`) so downloads use the same session.
+Treat that file like a password. Only ContentForge's own extension, holding the
+token, can write it.
+
+## 6. Where things live
+
+```
+data\contentforge.db              the catalogue and the task queue (back this up)
+data\config.json                  spreadsheet ID and bridge token
+data\google_*.json                your OAuth client and Google token (credentials)
+data\instagram_*                  Instagram session and the dedicated Chrome profile (credentials)
+downloads\<Platform>\<Creator>\   your media
+logs\worker.log                   what the worker did
+```
+
+None of it is ever committed to Git. See [`../SECURITY.md`](../SECURITY.md).
+
+## Rights and legal
+
+- Download and reuse only what you are authorised to. Downloading a public post
+  does not give you the right to republish it.
+- ContentForge uses your own signed-in session and only reaches content that
+  session can already see. It does not bypass logins, private accounts,
+  paywalls, rate limits or any other access control, and it will not be
+  extended to do so.
+- Instagram's and YouTube's terms of service restrict automated access. You are
+  responsible for complying with them and with copyright law where you live.

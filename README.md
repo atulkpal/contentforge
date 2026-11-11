@@ -51,9 +51,11 @@ pip install -r requirements.txt
 run_contentforge.bat
 ```
 
-The app opens at `http://localhost:8501`.
+The app opens at `http://localhost:8501` (this PC only), and a minimised worker window starts alongside it. The worker does all discovery and downloading, so closing the browser tab never interrupts a download. To start the worker at every sign-in instead, run `install_scheduled_task.ps1` once.
 
 First run creates `data/contentforge.db`. Nothing else is required to browse and download YouTube content.
+
+**New here?** Follow [`docs/setup.md`](docs/setup.md) step by step; every error message is explained in [`docs/troubleshooting.md`](docs/troubleshooting.md).
 
 ## Instagram setup
 
@@ -62,7 +64,7 @@ Two independent paths exist, and they are intentionally separate:
 1. **Manual collection (default).** Open Instagram in your normal Chrome profile, load a creator's grid, click the ContentForge extension, and press **Collect visible Instagram links**. The links arrive in the local bridge; import them from **Add content**.
 2. **Automatic profile discovery (optional).** ContentForge opens a dedicated Chrome profile stored in `data/instagram_browser_profile` and scans the profile you submit. Sign in there once. This profile is separate from your daily Chrome profile.
 
-Install the extension from `chrome_extension/` via `chrome://extensions` → Developer mode → **Load unpacked**.
+Install the extension from `chrome_extension/` via `chrome://extensions` → Developer mode → **Load unpacked**, then paste the bridge token from **Add content → Bridge token for the extension** into its popup once. The bridge refuses requests without it.
 
 The extension can read your Instagram session cookies so the downloader can authenticate. They are written to `data/instagram_session_cookies.txt` and never leave the machine. Treat that file like a password.
 
@@ -72,8 +74,10 @@ SQLite stays the source of truth. The spreadsheet is a mirror plus a command inb
 
 1. Create a Google Cloud project and an OAuth **Desktop** client.
 2. Save the client JSON as `data/google_oauth_client.json`.
-3. Create a spreadsheet and put its ID in the local configuration (see `docs/setup.md`).
-4. In **Settings**, authorize and run a full catalogue sync.
+3. Create a spreadsheet and paste its link into **Settings → Spreadsheet link or ID** (saved in `data/config.json`, never in the code).
+4. In **Settings**, press **Connect Google account**. The worker builds the INBOX and the catalogue tabs.
+
+Every INBOX row gets a stable Task ID in column I, so several rows can run at once without interfering, even if you sort the sheet.
 
 Inbox commands:
 
