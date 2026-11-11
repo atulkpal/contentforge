@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Atul Pal" }]
+maintainers = [{ name = "Ashwath AI" }]
 keywords = ["instagram", "youtube", "archiving", "streamlit", "sqlite"]
 classifiers = [
     "Environment :: Win32 (MS Windows)",
