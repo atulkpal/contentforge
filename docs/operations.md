@@ -1,0 +1,108 @@
+# Running ContentForge
+
+ContentForge has two processes:
+
+| Process | Started by | Purpose |
+|---|---|---|
+| Worker | `run_contentforge.bat`, or the logon Scheduled Task | Polls the Sheet, owns the queue, discovers and downloads |
+| UI | `run_contentforge.bat` (`streamlit run app.py`) | Catalogue, add content, downloads, settings |
+
+The worker is what makes remote work survive a closed browser. The UI can be
+opened and closed at any time; it never owns a download.
+
+## The worker
+
+```
+python worker.py                  # run until stopped
+python worker.py --once           # one pass, then exit
+python worker.py --dry-run        # read the Sheet, report, write nothing
+python worker.py --poll 30        # seconds between passes (default 15)
+python worker.py --log-level DEBUG
+```
+
+### One instance
+
+On start the worker creates `data/worker.lock` with its PID. A second launch
+reads the PID, checks whether it is alive, and exits with:
+
+```
+Another ContentForge worker is already running (pid 1234). Exiting.
+```
+
+If the previous worker crashed, the PID is no longer alive and the lock is
+reclaimed automatically. You never need to delete the lock by hand. If a PID was
+reused by an unrelated process, stop that process or delete
+`data/worker.lock` once; the worker will not delete a lock it does not own.
+
+### Heartbeat
+
+Every ten seconds the worker rewrites `data/worker_heartbeat.json` atomically:
+
+| Field | Meaning |
+|---|---|
+| `pid`, `worker_id` | The owning process |
+| `started_at`, `updated_at`, `updated_at_epoch` | When it started and last spoke |
+| `status` | `STARTING`, `POLLING`, `IDLE`, `STOPPED` |
+| `queue_depth` | Tasks waiting to run |
+| `current_task` | The claimed task, if any |
+| `last_error` | The most recent reconcile or reaper failure |
+| `dry_run`, `remote_enabled` | How this instance is configured |
+
+The UI treats a heartbeat older than 30 seconds as offline. A task whose lease
+expired becomes `STALLED` and is requeued by the next pass.
+
+### Logs
+
+`logs/worker.log`, rotated at 1 MB with five backups. Cookies, tokens and
+authorisation headers are never logged.
+
+### Dry run
+
+`--dry-run` reads `INBOX` without creating or repairing the tab, reports which
+rows would receive a Task ID and which tasks it would create, and writes nothing
+to the Sheet or to the queue. Reaping and execution are skipped. Use it before
+the first live run.
+
+## Starting and stopping
+
+- **Start:** double-click `run_contentforge.bat`, or let the logon Scheduled
+  Task start the worker.
+- **Stop:** close the console window or press `Ctrl+C`. The current file is
+  allowed to finish; the lock is released and a `STOPPED` heartbeat is written.
+- **Restart:** stop, then start again. Queued work resumes; completed assets are
+  not downloaded twice.
+
+## Google configuration
+
+The worker only polls the Sheet when `data/google_token.json` exists. Without
+it, the worker still drains tasks created by the local UI and logs
+`remote_enabled=false`. Nothing in the UI is blocked.
+
+## Sheet rollback
+
+The Task ID change is additive. To go back to the old layout:
+
+1. Stop the worker.
+2. Move the panels from `K:N` back to `J:M` and help from `O` back to `N`.
+3. Delete column `I`.
+
+The catalogue and `downloads/` are not involved. See
+`docs/baseline.md` for database rollback.
+
+## Troubleshooting
+
+| Symptom | Cause | Action |
+|---|---|---|
+| Worker exits immediately | Another worker holds the lock | Check `data/worker.lock`; stop the old process |
+| Heartbeat stays `POLLING` | A pass is waiting on Google | Check network and `logs/worker.log` |
+| Heartbeat missing | Worker is not running | Start it; the UI will show offline |
+| Task `STALLED` | The worker stopped mid-task | The next pass requeues it, up to three attempts |
+| `reconcile failed` in `last_error` | Sheets auth, quota or network | Re-authorise in the UI; check the log |
+| Row shows `Duplicate Task ID` | Two rows share column I | Clear column I on the copy; the next pass issues a new ID |
+
+## Data safety
+
+- `downloads/` is never deleted by the worker.
+- Existing `assets` rows are never removed or rewritten by the migration.
+- A deleted Sheet row never rolls back the catalogue; it records `ROW_LOST`.
+- Backups live in `backups/` and are never committed.

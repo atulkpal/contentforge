@@ -45,7 +45,7 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 
 ## Phase 3 — Detached worker
 
-- [ ] **13. Worker process** — single-instance lock, heartbeat, `--dry-run`, rotating log · M
+- [x] **13. Worker process** — single-instance lock, heartbeat, `--dry-run`, rotating log · M — `worker.py`, 13 tests including stale-lock reclaim and a write-free dry run
 - [ ] **14. Individual-URL DISCOVER + DOWNLOAD through worker** — works with UI closed · M
 - [ ] **15. Per-request scan files** — `scan_requests/<task_id>`, `scan_results/<task_id>` · M
 - [ ] **16. Heartbeat status + error attribution** — `STALLED`, resume, correct row gets the error · S

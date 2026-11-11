@@ -25,9 +25,9 @@ SHEET_STATUS = {
 }
 
 
-def read_inbox():
+def read_inbox(ensure=True):
     """Every row of INBOX, A:I, with its stable Task ID."""
-    return sheets_sync.get_inbox_rows()
+    return sheets_sync.get_inbox_rows(ensure=ensure)
 
 
 def _task_id(row) -> str:
@@ -70,23 +70,29 @@ def duplicate_rows(rows):
     return duplicates
 
 
-def assign_missing_ids(rows=None):
+def assign_missing_ids(rows=None, write=True):
     """Give every row with a command and no ID a fresh Task ID (§1.1).
 
     Returns the IDs written. A second call on the same sheet writes nothing.
+    With ``write=False`` the rows are labelled in memory only, so a dry run can
+    report what it would do without touching the sheet.
     """
-    rows = read_inbox() if rows is None else rows
+    if rows is None:
+        rows = read_inbox(ensure=write)
     assigned = []
     for row in rows:
         if _command(row) and not _task_id(row):
-            task_id = task_store.new_task_id()
-            sheets_sync.set_task_id(row["row"], task_id)
+            if write:
+                task_id = task_store.new_task_id()
+                sheets_sync.set_task_id(row["row"], task_id)
+            else:
+                task_id = f"dry-{int(row['row'])}"
             row["Task ID"] = task_id
             assigned.append(task_id)
     return assigned
 
 
-def park_duplicates(rows=None):
+def park_duplicates(rows=None, write=True):
     """Mark every copy of a duplicated ID as inert (§1.3).
 
     The lowest row owns the ID. The others get an explanation in ``Result`` and
@@ -98,7 +104,8 @@ def park_duplicates(rows=None):
     for group in duplicate_rows(rows).values():
         for row in group:
             if str(row.get("Result") or "") != DUPLICATE_MESSAGE:
-                sheets_sync.set_inbox_result(row["row"], DUPLICATE_MESSAGE)
+                if write:
+                    sheets_sync.set_inbox_result(row["row"], DUPLICATE_MESSAGE)
                 row["Result"] = DUPLICATE_MESSAGE
             parked.append(int(row["row"]))
     return parked
@@ -123,13 +130,14 @@ def _cancel_if_live(task_id):
     return False
 
 
-def sync_tasks(rows=None):
+def sync_tasks(rows=None, dry_run=False):
     """Mirror the sheet's rows into ``inbox_tasks``.
 
     New rows become queued tasks. A changed URL supersedes the old task and
     issues a new ID. A new command on a finished row reopens that same task,
     because the ID lives as long as the row (§1.1). A ``CANCEL`` stops a task
-    that has not finished.
+    that has not finished. ``dry_run`` describes the same decisions without
+    writing to the sheet or the queue.
     """
     rows = read_inbox() if rows is None else rows
     summary = {
@@ -144,18 +152,26 @@ def sync_tasks(rows=None):
         task = task_store.get_task(task_id)
 
         if task is None:
-            _new_task(row, task_id, command, url)
             summary["created"].append(task_id)
             if command == "CANCEL":
-                if _cancel_if_live(task_id):
+                if dry_run or _cancel_if_live(task_id):
                     summary["cancelled"].append(task_id)
-            elif task_store.enqueue(task_id):
-                summary["queued"].append(task_id)
+            else:
+                if dry_run:
+                    summary["queued"].append(task_id)
+                else:
+                    _new_task(row, task_id, command, url)
+                    if task_store.enqueue(task_id):
+                        summary["queued"].append(task_id)
             continue
 
         # A different URL is a different request (contract §1.4). Nothing is
         # deleted: the old task stays in history and its assets stay.
         if url and url != str(task.get("source_url") or ""):
+            summary["superseded"].append(task_id)
+            if dry_run:
+                summary["created"].append(task_id)
+                continue
             task_store.supersede(task_id)
             replacement = task_store.new_task_id()
             sheets_sync.set_task_id(row["row"], replacement)
@@ -163,29 +179,29 @@ def sync_tasks(rows=None):
             _new_task(row, replacement, command, url)
             if task_store.enqueue(replacement):
                 summary["queued"].append(replacement)
-            summary["superseded"].append(task_id)
             continue
 
         if int(row["row"]) != int(task.get("sheet_row") or 0):
-            if task_store.set_sheet_row(task_id, row["row"]):
+            if dry_run or task_store.set_sheet_row(task_id, row["row"]):
                 summary["moved"].append(task_id)
 
         if command == "CANCEL":
-            if _cancel_if_live(task_id):
+            if dry_run or _cancel_if_live(task_id):
                 summary["cancelled"].append(task_id)
             continue
 
         if command != str(task.get("command") or "").upper():
             status = str(task.get("status") or "").upper()
             if status in {"DONE", "FAILED", "CANCELLED"}:
-                if task_store.reopen(task_id, command):
+                if dry_run or task_store.reopen(task_id, command):
                     summary["reopened"].append(task_id)
             elif status in {"RECEIVED", "QUEUED"}:
-                task_store.set_command(task_id, command)
+                if dry_run or task_store.set_command(task_id, command):
+                    summary["reopened"].append(task_id)
     return summary
 
 
-def record_missing_rows(rows=None):
+def record_missing_rows(rows=None, dry_run=False):
     """Record ``ROW_LOST`` once for a live task whose row was deleted (§1.5).
 
     The task keeps running locally and the catalogue is never rolled back; only
@@ -203,23 +219,25 @@ def record_missing_rows(rows=None):
             continue
         if task_store.has_event(task["task_id"], "ROW_LOST"):
             continue
-        task_store.record_event(task["task_id"], "ROW_LOST", "INBOX row no longer present")
+        if not dry_run:
+            task_store.record_event(task["task_id"], "ROW_LOST", "INBOX row no longer present")
         lost.append(task["task_id"])
     return lost
 
 
-def reconcile():
+def reconcile(dry_run=False):
     """One full pass: IDs, duplicates, tasks, missing rows."""
-    rows = read_inbox()
-    assigned = assign_missing_ids(rows)
-    parked = park_duplicates(rows)
-    summary = sync_tasks(rows)
-    lost = record_missing_rows(rows)
+    rows = read_inbox(ensure=not dry_run)
+    assigned = assign_missing_ids(rows, write=not dry_run)
+    parked = park_duplicates(rows, write=not dry_run)
+    summary = sync_tasks(rows, dry_run=dry_run)
+    lost = record_missing_rows(rows, dry_run=dry_run)
     return {
         "rows": len(rows),
         "assigned": assigned,
         "parked": parked,
         "lost": lost,
+        "dry_run": dry_run,
         **summary,
     }
 

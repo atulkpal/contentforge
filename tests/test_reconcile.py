@@ -251,3 +251,14 @@ def test_sheet_status_vocabulary():
     assert sheet_tasks.sheet_status("FAILED", "DOWNLOAD") == "FAILED"
     assert sheet_tasks.sheet_status("STALLED", "DOWNLOAD") == "STALLED"
     assert sheet_tasks.sheet_status("SUPERSEDED", "DOWNLOAD") == "IMPORTED"
+
+
+def test_dry_run_plans_without_writing(sheet):
+    summary = sheet_tasks.reconcile(dry_run=True)
+
+    assert summary["dry_run"] is True
+    assert summary["assigned"] == ["dry-2", "dry-3"]
+    assert summary["created"] == ["dry-2", "dry-3"]
+    assert writes(sheet) == []
+    assert task_store.list_tasks() == []
+    assert [row["Task ID"] for row in sheet_tasks.read_inbox(ensure=False)] == ["", ""]

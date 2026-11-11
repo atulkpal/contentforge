@@ -398,9 +398,14 @@ def _ensure_remote_panels(service):
         service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID,body={"requests":legacy_delete}).execute()
 
 
-def get_inbox_rows():
-    """Rows of INBOX including the stable Task ID in column I (contract §1)."""
-    ensure_inbox()
+def get_inbox_rows(ensure=True):
+    """Rows of INBOX including the stable Task ID in column I (contract §1).
+
+    ``ensure=False`` reads without creating or repairing the tab, which is what
+    ``worker.py --dry-run`` uses so a rehearsal writes nothing to the sheet.
+    """
+    if ensure:
+        ensure_inbox()
     values = _cached_values(f"'{INBOX_TAB}'!A:I")
     rows = []
     for i, r in enumerate(values[1:], start=2):
