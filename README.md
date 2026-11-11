@@ -1,6 +1,10 @@
 # ContentForge
 
-A local-first desktop workspace for discovering, downloading and cataloguing Instagram and YouTube media, with an optional Google Sheet as a remote control surface.
+**Collect boldly. Organise beautifully.**
+
+A local-first archive for Instagram and YouTube, run from a Google Sheet on your phone.
+
+ContentForge discovers, downloads and catalogues the Instagram and YouTube media you are allowed to keep. A background worker on your PC does the work; a Google Sheet INBOX lets you queue it from your phone.
 
 Everything runs on your own machine. The catalogue lives in SQLite, the media lives in a folder you own, and nothing is uploaded anywhere except the spreadsheet rows you explicitly ask for.
 
@@ -121,3 +125,7 @@ Secrets stay local. Read [`SECURITY.md`](SECURITY.md) before using the Sheets in
 ## Licence
 
 [MIT](LICENSE)
+
+---
+
+Built by Atul Pal ([@atulkpal](https://github.com/atulkpal)).

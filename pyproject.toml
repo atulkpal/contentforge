@@ -1,7 +1,7 @@
 [project]
 name = "contentforge"
 version = "2.0.0"
-description = "Local-first Instagram and YouTube acquisition and catalogue workspace with an optional Google Sheets remote inbox"
+description = "A local-first archive for Instagram and YouTube, run from a Google Sheet on your phone."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
