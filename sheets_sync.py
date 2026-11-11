@@ -14,7 +14,26 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 CLIENT_FILE = DATA / "google_oauth_client.json"
 TOKEN_FILE = DATA / "google_token.json"
-SPREADSHEET_ID = "YOUR_SPREADSHEET_ID"
+CONFIG_FILE = Path(__file__).resolve().parent / "data" / "config.json"
+
+
+def load_spreadsheet_id() -> str:
+    """Your spreadsheet's ID, from ``CONTENTFORGE_SPREADSHEET_ID`` or ``data/config.json``.
+
+    It is never kept in the code: ``data/`` is Git-ignored, so a clone of the
+    repository carries no one's spreadsheet.
+    """
+    import os
+    value = os.environ.get("CONTENTFORGE_SPREADSHEET_ID", "").strip()
+    if value:
+        return value
+    try:
+        return str(json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("spreadsheet_id") or "").strip()
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+SPREADSHEET_ID = load_spreadsheet_id()
 MASTER_TAB = "ALL CONTENT"
 INBOX_TAB = "INBOX"
 CONTROL_TAB = "CONTROL"
@@ -236,6 +255,11 @@ def _service():
     except ImportError as exc:
         raise RuntimeError("Google Sheets packages are missing. Run: pip install -r requirements.txt") from exc
     DATA.mkdir(parents=True, exist_ok=True)
+    if not SPREADSHEET_ID:
+        raise RuntimeError(
+            f'No spreadsheet configured. Put {{"spreadsheet_id": "<the ID from your sheet URL>"}} in {CONFIG_FILE} '
+            "or set CONTENTFORGE_SPREADSHEET_ID."
+        )
     if not CLIENT_FILE.exists():
         raise RuntimeError(f"OAuth client JSON not found. Place the downloaded file at: {CLIENT_FILE}")
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]

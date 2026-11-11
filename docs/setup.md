@@ -52,7 +52,13 @@ If the worker cannot start, check `data/instagram_browser_worker.log` and confir
 
 ### Point ContentForge at it
 
-The current build keeps the spreadsheet ID in `sheets_sync.py` as `SPREADSHEET_ID`. A first-run configuration screen replaces this in 2.1; until then, edit that constant in your local clone. Never commit your own ID.
+Tell ContentForge which spreadsheet to use. Copy the ID from your sheet's URL (`https://docs.google.com/spreadsheets/d/<ID>/edit`) into `data/config.json`:
+
+```json
+{"spreadsheet_id": "<ID>"}
+```
+
+or set the environment variable `CONTENTFORGE_SPREADSHEET_ID`. `data/` is Git-ignored, so your ID never ends up in the repository.
 
 ### Authorize
 
