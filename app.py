@@ -395,7 +395,6 @@ def poll_google_inbox():
                     browser_state = {"status":"ready"}
         for item in inbox:
             command = str(item.get("Command", "")).strip().upper()
-            status = str(item.get("Status", "")).strip().upper()
             url = str(item.get("Source URL", "")).strip()
             content_ids_text = str(item.get("Content IDs", ""))
 
@@ -717,7 +716,7 @@ if page == "Overview":
         ("IN THE QUEUE", stats["queued"], "blue"),
         ("NEEDS ATTENTION", stats["failed"], "coral"),
     ]
-    for col, (label, value, style) in zip(cols, metrics):
+    for col, (label, value, style) in zip(cols, metrics, strict=True):
         with col:
             metric_card(label, value, style)
     st.write("")

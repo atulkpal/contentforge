@@ -3,7 +3,6 @@ SQLite remains the local source of truth. This module only mirrors catalogue dat
 """
 from __future__ import annotations
 import json, re, time
-from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from collections import defaultdict
@@ -398,7 +397,7 @@ def _ensure_remote_panels(service):
 
 
 def get_inbox_rows():
-    service = ensure_inbox()
+    ensure_inbox()
     values = _cached_values(f"'{INBOX_TAB}'!A:H")
     return [{"row": i, **{INBOX_HEADERS[j]: (r[j] if j < len(r) else "") for j in range(len(INBOX_HEADERS))}} for i, r in enumerate(values[1:], start=2)]
 
@@ -449,7 +448,7 @@ def get_settings():
 
 
 def get_delete_requests():
-    service = _service()
+    _service()
     values = _cached_values(f"'{MASTER_TAB}'!A:S", ttl=5)
     requests = []
     for i, row in enumerate(values[1:], start=2):
@@ -483,7 +482,7 @@ def sync_catalogue(assets):
     master_result = _sync_tab(service, MASTER_TAB, all_rows)
     creator_result = {"updated": 0, "added": 0, "tabs": 0}
     title_counts = defaultdict(int)
-    for creator, platform in rows_by_creator: title_counts[creator.casefold()] += 1
+    for creator, _platform in rows_by_creator: title_counts[creator.casefold()] += 1
     active_creator_tabs = set()
     for (creator, platform), rows in rows_by_creator.items():
         title = creator if title_counts[creator.casefold()] == 1 else _safe_title(f"{creator} ({platform})")
