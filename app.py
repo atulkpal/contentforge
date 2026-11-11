@@ -23,6 +23,7 @@ from database import (
 )
 from discovery import discover_url, DiscoveryError
 from downloader import download_asset
+from creator_identity import owner_of, should_reown, coauthor_names
 from instagram_bridge import start_bridge, read_inbox, clear_inbox
 from instagram import is_profile_url, request_automatic_profile_scan, get_browser_state, clear_browser_results
 from sheets_sync import (sync_catalogue, CLIENT_FILE, TOKEN_FILE, SPREADSHEET_ID, get_inbox_rows, update_inbox_row, get_delete_requests, mark_delete_request, get_control, set_control_status, get_settings, _content_id, _metadata)
@@ -112,6 +113,12 @@ def repair_instagram_creator(asset, downloaded_path):
         meta = json.loads(sidecar.read_text(encoding="utf-8"))
     except Exception:
         return downloaded_path, None
+    if not should_reown(asset):
+        # The user asked for this profile. Keep the owner and the file where the
+        # downloader put them; only record the coauthors the sidecar exposes.
+        meta.update({"username": str(asset.get("creator") or ""), "fullname": meta.get("fullname") or ""})
+        update_asset_metadata(asset["id"], json.dumps(meta, ensure_ascii=False, default=str))
+        return downloaded_path, None
     owner = meta.get("owner") if isinstance(meta.get("owner"), dict) else {}
     creator = str(meta.get("username") or owner.get("username") or "").strip()
     fullname = str(meta.get("fullname") or owner.get("full_name") or "").strip()
@@ -152,6 +159,13 @@ def reconcile_instagram_creators_once():
             continue
         try:
             meta = json.loads(sidecar.read_text(encoding="utf-8"))
+            if not should_reown(asset):
+                # Scan-originated: requested creator owns the row and the folder.
+                # Record coauthors, but never move the media or rewrite the owner.
+                if coauthor_names(meta):
+                    meta.update({"username": str(asset.get("creator") or ""), "fullname": meta.get("fullname") or ""})
+                    update_asset_metadata(asset["id"], json.dumps(meta, ensure_ascii=False, default=str))
+                continue
             owner = meta.get("owner") if isinstance(meta.get("owner"), dict) else {}
             username = str(meta.get("username") or owner.get("username") or "").strip()
             if not username:
@@ -786,6 +800,9 @@ elif page == "Library":
             st.rerun()
     else:
         df = pd.DataFrame(assets)
+        metas = {asset["id"]: metadata_for(asset) for asset in assets}
+        owner_names = {owner_of(asset) for asset in assets}
+        collaborator_names = {name for meta in metas.values() for name in coauthor_names(meta)}
         f1, f2, f3, f4 = st.columns([2, 1, 1, 1])
         with f1:
             query = st.text_input("SEARCH THE ARCHIVE", placeholder="Creator, caption, hashtag, shortcode…")
@@ -794,19 +811,20 @@ elif page == "Library":
         with f3:
             status = st.selectbox("STATUS", ["All"] + sorted(df["status"].fillna("Unknown").unique().tolist()))
         with f4:
-            creator_options = ["All"] + sorted(df["creator"].fillna("Unknown").unique().tolist())
+            creator_options = ["All"] + sorted(owner_names | collaborator_names)
             creator = st.selectbox("CREATOR", creator_options)
 
         filtered = []
         q = query.casefold().strip()
         for asset in assets:
-            meta = metadata_for(asset)
+            meta = metas[asset["id"]]
+            coauthors = coauthor_names(meta)
             tags_value = meta.get("tags") or []
             if not isinstance(tags_value, (list, tuple)):
                 tags_value = [str(tags_value)]
             haystack = " ".join(str(x or "") for x in [
-                asset.get("title"), asset.get("creator"), asset.get("source_url"),
-                meta.get("description"), " ".join(map(str, tags_value)),
+                asset.get("title"), asset.get("creator"), asset.get("requested_creator"), asset.get("source_url"),
+                meta.get("description"), " ".join(map(str, tags_value)), " ".join(coauthors),
                 meta.get("shortcode"), meta.get("post_shortcode")
             ]).casefold()
             if q and q not in haystack:
@@ -815,7 +833,7 @@ elif page == "Library":
                 continue
             if status != "All" and asset.get("status") != status:
                 continue
-            if creator != "All" and (asset.get("creator") or "Unknown") != creator:
+            if creator != "All" and creator != owner_of(asset) and creator not in coauthors:
                 continue
             filtered.append((asset, meta))
 

@@ -199,7 +199,7 @@ def main():
                                 kind='Reel' if parts_link[-2].lower() in {'reel','reels'} else ('Video' if parts_link[-2].lower()=='tv' else 'Post')
                                 meta={'id':shortcode,'shortcode':shortcode,'username':username,'subcategory':kind.lower(),'url':link}
                                 import json as _json
-                                items.append({'platform':'Instagram','creator':username,'title':f'Instagram {kind} {shortcode}','source_url':link,'extractor_id':shortcode,'upload_date':None,'duration':None,'view_count':None,'description':None,'thumbnail':None,'metadata_json':_json.dumps(meta,ensure_ascii=False)})
+                                items.append({'platform':'Instagram','creator':username,'title':f'Instagram {kind} {shortcode}','source_url':link,'extractor_id':shortcode,'upload_date':None,'duration':None,'view_count':None,'description':None,'thumbnail':None,'metadata_json':_json.dumps(meta,ensure_ascii=False),'requested_creator':username})
                             message=(f'Profile scan: {len(items)} new links from @{username}; {len(links)} unique links visible in this scan. Run DISCOVER again for the next batch.' if items else f'No unseen links in the currently accessible portion of @{username}. The profile may be fully scanned or Instagram may have limited loading.')
                             state(status='scanned' if items else 'ready',message=message,result=items,browser_url=current_url,profile=username,discovered_total=len(links),new_batch_count=len(items))
                             # Close the profile tab after the app has imported the

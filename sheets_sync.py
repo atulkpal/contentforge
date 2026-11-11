@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from collections import defaultdict
 
+from creator_identity import owner_of, coauthor_names
+
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 CLIENT_FILE = DATA / "google_oauth_client.json"
@@ -78,7 +80,7 @@ HEADERS = [
     "Title", "Description / Caption", "Published Date", "Duration (seconds)",
     "Views", "Likes", "Dislikes", "Comments", "Hashtags", "Thumbnail URL",
     "Download Status", "Local File Path", "Last Synced", "Sheet Action",
-    "Media Count", "Downloaded Assets"
+    "Media Count", "Downloaded Assets", "Collaborators"
 ]
 
 
@@ -182,7 +184,7 @@ def _row(asset):
     if published and re.fullmatch(r"\d{8}", str(published)):
         published = f"{str(published)[:4]}-{str(published)[4:6]}-{str(published)[6:8]}"
     return [
-        _content_id(asset, meta), asset.get("platform") or "Unknown", asset.get("creator") or "Unknown Creator",
+        _content_id(asset, meta), asset.get("platform") or "Unknown", owner_of(asset),
         content_type, asset.get("source_url") or "", asset.get("title") or "Untitled",
         meta.get("description") or asset.get("description") or "", published or "",
         asset.get("duration") or meta.get("duration") or meta.get("audio_duration") or "",
@@ -191,7 +193,7 @@ def _row(asset):
         ", ".join(str(x).lstrip("#") for x in tags) if isinstance(tags, (list, tuple)) else _text(tags),
         asset.get("thumbnail") or meta.get("display_url") or meta.get("thumbnail") or "", asset.get("status") or "Queued",
         asset.get("file_path") or "", datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"), "",
-        media_count, downloaded_assets
+        media_count, downloaded_assets, ", ".join(coauthor_names(meta))
     ]
 
 
@@ -243,7 +245,7 @@ def _ensure_tab(service, tabs, title):
     sid = response["replies"][0]["addSheet"]["properties"]["sheetId"]
     tabs[title] = sid
     service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:U1",
+        spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:V1",
         valueInputOption="RAW", body={"values": [HEADERS]}
     ).execute()
     return sid
@@ -251,13 +253,13 @@ def _ensure_tab(service, tabs, title):
 
 def _sync_tab(service, title, rows):
     # ContentForge-owned rows are upserted by Content ID; stale IDs are removed after local deletion.
-    got = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:U").execute()
+    got = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:V").execute()
     existing = got.get("values", [])
     if not existing:
-        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:U1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
+        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:V1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
         existing = [HEADERS]
     elif existing[0][:len(HEADERS)] != HEADERS:
-        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:U1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
+        service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1:V1", valueInputOption="RAW", body={"values": [HEADERS]}).execute()
     id_to_row = {}
     for idx, row in enumerate(existing[1:], start=2):
         if row and row[0]: id_to_row[str(row[0])] = idx
@@ -268,13 +270,13 @@ def _sync_tab(service, title, rows):
             old_row = existing[id_to_row[row_id]-1]
             if len(old_row) > 18 and not row[18]:
                 row[18] = old_row[18]
-            updates.append({"range": f"'{title}'!A{id_to_row[row_id]}:U{id_to_row[row_id]}", "values": [row]})
+            updates.append({"range": f"'{title}'!A{id_to_row[row_id]}:V{id_to_row[row_id]}", "values": [row]})
         else:
             appends.append(row)
     if updates:
         service.spreadsheets().values().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"valueInputOption": "RAW", "data": updates}).execute()
     if appends:
-        service.spreadsheets().values().append(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:U", valueInputOption="RAW", insertDataOption="INSERT_ROWS", body={"values": appends}).execute()
+        service.spreadsheets().values().append(spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A:V", valueInputOption="RAW", insertDataOption="INSERT_ROWS", body={"values": appends}).execute()
     # Remove rows whose Content IDs no longer exist locally. Delete bottom-up to preserve row indexes.
     local_ids = {str(row[0]) for row in rows}
     stale_rows = [idx for cid, idx in id_to_row.items() if cid not in local_ids]

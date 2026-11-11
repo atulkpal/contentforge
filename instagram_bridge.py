@@ -68,6 +68,7 @@ class Handler(BaseHTTPRequestHandler):
                         u=str(x.get('source_url',''))
                         if u.startswith(('https://www.instagram.com/p/','https://www.instagram.com/reel/','https://www.instagram.com/tv/')) and u not in seen:
                             clean={k:x.get(k) for k in ('platform','creator','title','source_url','extractor_id','upload_date','duration','view_count','description','thumbnail','metadata_json')}
+                            clean['requested_creator']=payload.get('creator') or x.get('creator')
                             existing.append(clean); accepted.append(clean); seen.add(u)
                     INBOX.write_text(json.dumps(existing,ensure_ascii=False,indent=2),encoding='utf-8')
                     SCAN_RESULT.write_text(json.dumps({'request_id':payload.get('request_id'),'status':'scanned','message':f"Collected {len(items)} links from @{payload.get('creator','unknown')}; {len(accepted)} new links.",'result':items,'accepted':len(accepted),'total':len(existing),'creator':payload.get('creator')},ensure_ascii=False),encoding='utf-8')
@@ -80,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
                     for x in items:
                         u=str(x.get('source_url',''))
                         if u.startswith(('https://www.instagram.com/p/','https://www.instagram.com/reel/','https://www.instagram.com/tv/')):
-                            clean.append({k:x.get(k) for k in ('platform','creator','title','source_url','extractor_id','upload_date','duration','view_count','description','thumbnail','metadata_json')})
+                            clean.append({**{k:x.get(k) for k in ('platform','creator','title','source_url','extractor_id','upload_date','duration','view_count','description','thumbnail','metadata_json')}, 'requested_creator': x.get('creator')})
                     for x in clean:
                         if x['source_url'] not in seen: existing.append(x); seen.add(x['source_url'])
                     INBOX.write_text(json.dumps(existing,ensure_ascii=False,indent=2),encoding='utf-8')

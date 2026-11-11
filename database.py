@@ -106,21 +106,57 @@ def initialize():
         conn.execute("UPDATE assets SET status='Queued', error='Recovered after interrupted session', updated_at=CURRENT_TIMESTAMP WHERE status='In Progress'")
 
 def add_asset(item):
+    platform = item.get("platform") or "Unknown"
+    # Instagram serves one post under /p/X/ and /reel/X/. The shortcode is the
+    # identity, so a second route must not create a second row (contract §10.4).
+    if str(platform).lower() == "instagram" and item.get("extractor_id"):
+        if find_asset_by_shortcode(platform, item["extractor_id"]):
+            return False
+    requested = str(item.get("requested_creator") or "").strip() or None
     with connect() as conn:
         cur = conn.execute("""
             INSERT OR IGNORE INTO assets
             (platform, creator, title, source_url, extractor_id, upload_date,
-             duration, view_count, description, thumbnail, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             duration, view_count, description, thumbnail, metadata_json,
+             requested_creator)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            item.get("platform") or "Unknown", item.get("creator"),
+            platform, item.get("creator"),
             item.get("title") or "Untitled", item["source_url"],
             item.get("extractor_id"), item.get("upload_date"),
             item.get("duration"), item.get("view_count"),
             item.get("description"), item.get("thumbnail"),
-            item.get("metadata_json")
+            item.get("metadata_json"), requested
         ))
         return cur.rowcount == 1
+
+
+def find_asset_by_shortcode(platform, shortcode):
+    """Return the row holding this platform-native ID, if any."""
+    shortcode = str(shortcode or "").strip().lower()
+    if not shortcode:
+        return None
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM assets WHERE platform=? AND lower(extractor_id)=? ORDER BY id LIMIT 1",
+            (platform, shortcode),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def find_duplicate_shortcodes():
+    """Read-only report of catalogue rows sharing one Instagram shortcode."""
+    with connect() as conn:
+        return [dict(r) for r in conn.execute("""
+            SELECT platform, lower(extractor_id) AS shortcode, COUNT(*) AS rows,
+                   GROUP_CONCAT(id) AS ids
+              FROM assets
+             WHERE platform='Instagram'
+               AND extractor_id IS NOT NULL AND extractor_id <> ''
+             GROUP BY platform, lower(extractor_id)
+            HAVING COUNT(*) > 1
+             ORDER BY shortcode
+        """)]
 
 def get_assets():
     with connect() as conn:
