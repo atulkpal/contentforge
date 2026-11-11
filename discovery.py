@@ -78,6 +78,27 @@ def _normalise(info, fallback_url=None, parent=None):
     }
 
 
+class _ErrorLog:
+    """yt-dlp logger that keeps the last error message and drops the rest."""
+
+    def __init__(self):
+        self.last = ""
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        text = str(msg or "").replace("ERROR: ", "", 1).strip()
+        if text:
+            self.last = text[:500]
+
+
 def discover_url(url, max_items=50, instagram_browser_cookies=True, instagram_cookies_file=None):
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -88,10 +109,14 @@ def discover_url(url, max_items=50, instagram_browser_cookies=True, instagram_co
         except InstagramError as exc:
             raise DiscoveryError(str(exc)) from exc
 
+    errors = _ErrorLog()
     options = {
         "quiet": True, "no_warnings": True, "skip_download": True,
         "extract_flat": "in_playlist", "playlistend": int(max_items),
+        # Skip broken entries inside a playlist, but see the guard below for
+        # a URL that cannot be read at all.
         "ignoreerrors": True, "noplaylist": False, "socket_timeout": 30,
+        "logger": errors,
     }
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
@@ -101,7 +126,12 @@ def discover_url(url, max_items=50, instagram_browser_cookies=True, instagram_co
         raise DiscoveryError("Could not access this source. Details: " + message) from exc
 
     if not info:
-        return []
+        # ``ignoreerrors`` turns "this URL does not exist" into an empty
+        # result; a source that yields nothing at all is a failure.
+        detail = errors.last or "nothing could be read from this URL"
+        raise DiscoveryError(
+            "Could not access this source. It may be private, removed or mistyped. Details: " + detail
+        )
     entries = info.get("entries")
     if entries is None:
         entries = [info]
