@@ -64,7 +64,7 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 ## Phase 5 — Row isolation, live
 
 - [x] **21. `Task ID` column + panel shift** — `I` data, `J` spacer, `K:N` panels, `O` help, idempotent migration · M — one insert-before-J request; rehearsed on a copy tab, then live 2026-11-12: A:H and Task IDs unchanged, dropdowns moved K→L, re-run writes nothing; INBOX values backed up to `data/inbox-before-layout-migration-20261112-030552.json`
-- [ ] **22. ID-matched writes** — remove every row-number status write · M
+- [x] **22. ID-matched writes** — remove every row-number status write · M — `update_inbox_row` deleted; status, Task ID and duplicate writes go through `guarded_inbox_write` (fresh read → locate by ID/URL → write → read back → undo + retry if a sort moved the row). Row developer metadata was tested and rejected: it does not follow a sort
 - [ ] **23. Three-row interference test** — DISCOVER / DOWNLOAD / bad DISCOVER, then reordered · S
 
 **Checkpoint F** — user reproduces from phone · F1–F4 resolved with evidence · no data lost

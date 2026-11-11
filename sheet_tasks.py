@@ -84,7 +84,9 @@ def assign_missing_ids(rows=None, write=True):
         if _command(row) and not _task_id(row):
             if write:
                 task_id = task_store.new_task_id()
-                sheets_sync.set_task_id(row["row"], task_id)
+                if not sheets_sync.set_task_id(row["row"], task_id, _url(row)):
+                    # The row moved or changed while we wrote; the next pass retries.
+                    continue
             else:
                 task_id = f"dry-{int(row['row'])}"
             row["Task ID"] = task_id
@@ -105,7 +107,7 @@ def park_duplicates(rows=None, write=True):
         for row in group:
             if str(row.get("Result") or "") != DUPLICATE_MESSAGE:
                 if write:
-                    sheets_sync.set_inbox_result(row["row"], DUPLICATE_MESSAGE)
+                    sheets_sync.set_inbox_result(row["row"], DUPLICATE_MESSAGE, _task_id(row))
                 row["Result"] = DUPLICATE_MESSAGE
             parked.append(int(row["row"]))
     return parked
@@ -174,7 +176,8 @@ def sync_tasks(rows=None, dry_run=False):
                 continue
             task_store.supersede(task_id)
             replacement = task_store.new_task_id()
-            sheets_sync.set_task_id(row["row"], replacement)
+            if not sheets_sync.set_task_id(row["row"], replacement, url, replacing=task_id):
+                continue
             row["Task ID"] = replacement
             _new_task(row, replacement, command, url)
             if task_store.enqueue(replacement):
@@ -265,8 +268,8 @@ def write_status(task_id, status=None, result=None, content_ids=None, command=No
     """Write a task's outcome to whichever row currently holds its ID (§7).
 
     Returns True when the row was found (even if the values were already
-    correct), False when it was missing or ambiguous. A row number is never
-    trusted; the whole ID column is scanned on every call.
+    correct), False when it was missing, ambiguous or kept moving. The row is
+    located by Task ID on a fresh read and confirmed after the write (Task 22).
     """
     rows = read_inbox()
     task_id = str(task_id or "").strip()
@@ -276,7 +279,6 @@ def write_status(task_id, status=None, result=None, content_ids=None, command=No
         return False
 
     matches.sort(key=lambda row: int(row["row"]))
-    owner = matches[0]
     # A copy that reconciliation already marked is inert (§1.3). Anything else
     # sharing the ID is a genuine ambiguity and must not be guessed (§7).
     unmarked = [row for row in matches[1:] if str(row.get("Result") or "") != DUPLICATE_MESSAGE]
@@ -287,21 +289,11 @@ def write_status(task_id, status=None, result=None, content_ids=None, command=No
         task_store.park(task_id, AMBIGUOUS_MESSAGE)
         return False
 
-    new_status = owner.get("Status") or "" if status is None else str(status)
-    new_result = owner.get("Result") or "" if result is None else str(result)
-    new_ids = owner.get("Content IDs") or "" if content_ids is None else str(content_ids)
-    new_command = None if command is None else str(command)
-
-    unchanged = (
-        new_status == str(owner.get("Status") or "")
-        and new_result == str(owner.get("Result") or "")
-        and new_ids == str(owner.get("Content IDs") or "")
-        and (new_command is None or new_command == str(owner.get("Command") or ""))
-    )
-    if unchanged:
-        return True
-
-    sheets_sync.update_inbox_row(
-        owner["row"], new_status, new_result, new_ids, command=new_command
-    )
+    outcome = sheets_sync.write_task_row(task_id, status, result, content_ids, command=command)
+    if outcome == sheets_sync.MISSING:
+        task_store.record_event(task_id, "ROW_LOST", "INBOX row no longer present")
+        return False
+    if outcome == sheets_sync.CONFLICT:
+        task_store.record_event(task_id, "WRITE_CONFLICT", "the row kept moving during the write")
+        return False
     return True

@@ -552,39 +552,155 @@ def get_inbox_rows(ensure=True):
     return rows
 
 
-def set_task_id(row_number, task_id):
-    """Write the stable ID once. Never used to clear an ID."""
-    service = ensure_inbox()
-    target = f"'{INBOX_TAB}'!I{int(row_number)}"
+WRITTEN, UNCHANGED, MISSING, CONFLICT = "written", "unchanged", "missing", "conflict"
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _inbox_grid(service):
+    """A fresh read of INBOX A:I, every row padded to nine cells."""
+    got = service.spreadsheets().values().get(
+        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!A:I").execute().get("values", [])
+    return [[str(c) for c in r] + [""] * (9 - len(r)) for r in got]
+
+
+def _inbox_row(service, row_number):
+    got = service.spreadsheets().values().get(
+        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!A{row_number}:I{row_number}").execute().get("values", [])
+    cells = [str(c) for c in got[0]] if got else []
+    return cells + [""] * (9 - len(cells))
+
+
+def _put_back(service, row_number, first, width, before, occupant) -> bool:
+    """Undo a write that landed on a row which moved in during the write.
+
+    The row now at ``row_number`` is matched to its pre-write self by every
+    column the write did not touch; its old values are written back.
+    """
+    touched = set(range(first, first + width))
+    key = lambda cells: [c for i, c in enumerate(cells[:9]) if i not in touched]  # noqa: E731
+    matches = [r for r in before[1:] if key(r) == key(occupant)]
+    if len(matches) != 1:
+        print(f"ContentForge: could not restore INBOX row {row_number} after a sort ({len(matches)} candidates).")
+        return False
+    if occupant[first:first + width] == matches[0][first:first + width]:
+        return True  # the write did not land on this row; nothing to undo
     _execute_with_backoff(service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=target, valueInputOption="RAW",
-        body={"values": [[str(task_id)]]}))
-    _invalidate_reads(f"'{INBOX_TAB}'!A:I")
+        spreadsheetId=SPREADSHEET_ID,
+        range=f"'{INBOX_TAB}'!{inbox_layout.col(first)}{row_number}:{inbox_layout.col(first + width - 1)}{row_number}",
+        valueInputOption="RAW", body={"values": [matches[0][first:first + width]]}))
+    return True
 
 
-def set_inbox_result(row_number, result):
-    """Write only column E, used to park a duplicate row without touching Status."""
+def guarded_inbox_write(locate, build, first_col, belongs, attempts=3):
+    """Write one INBOX row chosen by content, never by a remembered row number.
+
+    ``locate(grid)``  → 1-based row number on a fresh read, or ``None``
+    ``build(cells)``  → values to write from column ``first_col`` (0-based), or ``None`` if nothing changes
+    ``belongs(cells)`` → True when, after the write, that row is still the intended one
+
+    The Sheets API cannot write "where column I equals X", and row tags do not
+    follow a sort (tested 2026-11-12). So each write is confirmed by reading
+    the row back; if a sort moved another row into place, its values are put
+    back and the write is retried at the row's new position.
+    Returns ``written``, ``unchanged``, ``missing`` or ``conflict``.
+    """
     service = ensure_inbox()
-    target = f"'{INBOX_TAB}'!E{int(row_number)}"
-    _execute_with_backoff(service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=target, valueInputOption="RAW",
-        body={"values": [[str(result)]]}))
-    _invalidate_reads(f"'{INBOX_TAB}'!A:I")
+    for _ in range(attempts):
+        before = _inbox_grid(service)
+        row_number = locate(before)
+        if row_number is None:
+            return MISSING
+        values = build(before[row_number - 1])
+        if values is None:
+            return UNCHANGED
+        last = first_col + len(values) - 1
+        _execute_with_backoff(service.spreadsheets().values().update(
+            spreadsheetId=SPREADSHEET_ID,
+            range=f"'{INBOX_TAB}'!{inbox_layout.col(first_col)}{row_number}:{inbox_layout.col(last)}{row_number}",
+            valueInputOption="RAW", body={"values": [values]}))
+        _invalidate_reads()
+        after = _inbox_row(service, row_number)
+        if belongs(after):
+            return WRITTEN
+        # The sheet was re-ordered during the write. Undo anything that landed
+        # on the row that moved in, and check whether the intended row (now
+        # elsewhere) already carries the write before trying again.
+        _put_back(service, row_number, first_col, len(values), before, after)
+        _invalidate_reads()
+        now = _inbox_grid(service)
+        if any(belongs(cells) and cells[first_col:last + 1] == values for cells in now[1:]):
+            return WRITTEN
+    return CONFLICT
 
 
-def update_inbox_row(row_number, status, result="", content_ids="", command=None):
-    service = ensure_inbox()
-    current = _cached_values(f"'{INBOX_TAB}'!G{row_number}")
-    submitted_at = current[0][0] if current and current[0] else datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    updated_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    if command is not None:
-        values = [[command, status, result, content_ids, submitted_at, updated_at]]
-        target = f"'{INBOX_TAB}'!C{row_number}:H{row_number}"
-    else:
-        values = [[status, result, content_ids, submitted_at, updated_at]]
-        target = f"'{INBOX_TAB}'!D{row_number}:H{row_number}"
-    _execute_with_backoff(service.spreadsheets().values().update(spreadsheetId=SPREADSHEET_ID, range=target, valueInputOption="RAW", body={"values": values}))
-    _invalidate_reads(f"'{INBOX_TAB}'!A:H", f"'{INBOX_TAB}'!G{row_number}")
+def set_task_id(row_number, task_id, expected_url, replacing=""):
+    """Put a Task ID on the row for ``expected_url`` whose ID cell is ``replacing``.
+
+    The row number is only a hint: if the sheet was re-ordered, the row is
+    found again by URL. Returns True once the ID is confirmed on that row.
+    """
+    url = str(expected_url or "").strip()
+    old = str(replacing or "").strip()
+
+    def fits(cells):
+        return cells[0].strip() == url and cells[8].strip() == old
+
+    def locate(grid):
+        if 1 < row_number <= len(grid) and fits(grid[row_number - 1]):
+            return row_number
+        candidates = [i for i, cells in enumerate(grid[1:], start=2) if fits(cells) and cells[2].strip()]
+        return candidates[0] if len(candidates) == 1 else None
+
+    result = guarded_inbox_write(
+        locate, lambda cells: [str(task_id)], 8,
+        lambda cells: cells[0].strip() == url and cells[8].strip() == str(task_id))
+    return result == WRITTEN
+
+
+def set_inbox_result(row_number, result, task_id):
+    """Mark a duplicate copy of ``task_id`` (column E only). The lowest row is left alone."""
+    task_id = str(task_id)
+
+    def locate(grid):
+        rows = [i for i, cells in enumerate(grid[1:], start=2) if cells[8].strip() == task_id]
+        copies = rows[1:]
+        if row_number in copies:
+            return row_number
+        unmarked = [i for i in copies if grid[i - 1][4] != str(result)]
+        return unmarked[0] if unmarked else None
+
+    return guarded_inbox_write(
+        locate, lambda cells: None if cells[4] == str(result) else [str(result)], 4,
+        lambda cells: cells[8].strip() == task_id) in {WRITTEN, UNCHANGED}
+
+
+def write_task_row(task_id, status, result, content_ids, command=None):
+    """Status write for the row that owns ``task_id`` (the lowest row carrying it).
+
+    Writes C:H (with a command) or D:H. ``Submitted At`` is preserved; a row
+    that already shows these values is not rewritten.
+    """
+    task_id = str(task_id)
+
+    def locate(grid):
+        rows = [i for i, cells in enumerate(grid[1:], start=2) if cells[8].strip() == task_id]
+        return rows[0] if rows else None
+
+    def build(cells):
+        # ``None`` keeps what the row shows now, on this fresh read.
+        new = [cells[3] if status is None else str(status),
+               cells[4] if result is None else str(result),
+               cells[5] if content_ids is None else str(content_ids)]
+        if new == cells[3:6] and (command is None or cells[2] == str(command)):
+            return None
+        tail = new + [cells[6] or _now_iso(), _now_iso()]
+        return ([str(command)] + tail) if command is not None else tail
+
+    return guarded_inbox_write(locate, build, 2 if command is not None else 3,
+                               lambda cells: cells[8].strip() == task_id)
 
 
 def get_control():
