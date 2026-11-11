@@ -1,4 +1,27 @@
 const statusEl = document.getElementById('status');
+const BRIDGE = 'http://127.0.0.1:8765';
+const tokenEl = document.getElementById('token');
+
+async function savedToken() {
+  const {bridgeToken} = await chrome.storage.local.get('bridgeToken');
+  return bridgeToken || '';
+}
+
+(async () => {
+  if (!(await savedToken())) {
+    document.getElementById('setup').open = true;
+    statusEl.textContent = 'First time: paste the bridge token below.';
+  }
+})();
+
+document.getElementById('save').addEventListener('click', async () => {
+  const value = tokenEl.value.trim();
+  if (value.length < 20) { statusEl.textContent = 'That does not look like a ContentForge bridge token.'; return; }
+  await chrome.storage.local.set({bridgeToken: value});
+  tokenEl.value = '';
+  document.getElementById('setup').open = false;
+  statusEl.textContent = 'Token saved. You can collect links now.';
+});
 
 function extractVisibleInstagramItems() {
   const RESERVED = new Set(['p','reel','reels','tv','stories','explore','accounts','direct','about','developer','challenge']);
@@ -60,12 +83,15 @@ document.getElementById('scan').addEventListener('click', async () => {
     if (!result.items?.length) {
       throw new Error(`No media links detected. Inspected ${result.anchors_seen} linked elements. Scroll the profile grid until thumbnails are visible, then collect again.`);
     }
+    const token = await savedToken();
+    if (!token) throw new Error('Paste the bridge token from ContentForge first (Bridge token, below).');
     const cookies = await chrome.cookies.getAll({domain: 'instagram.com'});
-    const response = await fetch('http://127.0.0.1:8765/catalogue', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
+    const response = await fetch(`${BRIDGE}/catalogue`, {
+      method: 'POST', headers: {'Content-Type': 'application/json', 'X-ContentForge-Token': token},
       body: JSON.stringify({items: result.items, page: result.page, cookies})
     });
-    const data = await response.json();
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 403) document.getElementById('setup').open = true;
     if (!response.ok) throw new Error(data.error || 'Local ContentForge bridge rejected the links.');
     const c = result.counts;
     statusEl.textContent = `Collected ${data.accepted} links from @${result.creator}\n${c.reels} Reels · ${c.posts} posts · ${c.videos} videos\n${data.total_pending} links waiting in ContentForge. Switch to ContentForge and click “Import Chrome links”.`;

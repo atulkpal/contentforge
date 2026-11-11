@@ -14,4 +14,4 @@ rem If the logon Scheduled Task already started it, this copy exits at once.
 start "ContentForge Worker" /min ".venv\Scripts\python.exe" worker.py
 
 call .venv\Scripts\activate.bat
-streamlit run app.py
+streamlit run app.py --server.address localhost

@@ -27,6 +27,7 @@ import sheet_tasks
 import sheets_sync
 import task_store
 from core import acquisition, worker_requests
+from redact import RedactingFilter
 from database import get_assets, update_asset_status
 
 ROOT = Path(__file__).resolve().parent
@@ -180,6 +181,11 @@ def configure_logging(log_path=LOG_FILE, level="INFO", console=True):
     )
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
+    # Credentials never reach a log, even inside a downloader's error text.
+    for existing in list(logger.filters):
+        if isinstance(existing, RedactingFilter):
+            logger.removeFilter(existing)
+    logger.addFilter(RedactingFilter())
     if console:
         stream_handler = logging.StreamHandler()
         stream_handler.setFormatter(formatter)

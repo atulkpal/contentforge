@@ -40,3 +40,13 @@ config.local.json
 
 # ---- generated knowledge graph (graphify) ----
 graphify-out/
+
+# ---- credentials, wherever they are saved by mistake ----
+client_secret*.json
+*oauth*client*.json
+**/google_token*.json
+token.json
+*cookies*.txt
+*.cookies
+*session_cookies*
+.streamlit/secrets.toml

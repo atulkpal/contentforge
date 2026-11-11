@@ -1,1 +1,18 @@
-<!doctype html><html><head><meta charset="utf-8"><style>body{font:14px Arial;width:330px;padding:12px;background:#15171c;color:#f5f5f5}button{width:100%;padding:11px;background:#ff4b4b;color:white;border:0;border-radius:6px;font-weight:bold;cursor:pointer}p{line-height:1.4;color:#c4c8d0}#status{margin-top:10px;white-space:pre-wrap;color:#9fe5ad}</style></head><body><b>ContentForge</b><p>Open an Instagram profile. Scroll the profile grid to load more posts and Reels. Collect as often as you like; duplicates are removed.</p><button id="scan">Collect visible Instagram links</button><div id="status"></div><script src="popup.js"></script></body></html>
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{font:14px Arial;width:330px;padding:12px;background:#15171c;color:#f5f5f5}
+button{width:100%;padding:11px;background:#ff4b4b;color:white;border:0;border-radius:6px;font-weight:bold;cursor:pointer}
+button.small{padding:6px;background:#2f3440;font-weight:normal;margin-top:6px}
+input{width:100%;box-sizing:border-box;padding:7px;border-radius:5px;border:1px solid #3a3f4b;background:#0f1115;color:#f5f5f5;font:12px monospace}
+p{line-height:1.4;color:#c4c8d0}#status{margin-top:10px;white-space:pre-wrap;color:#9fe5ad}
+details{margin-top:12px;color:#c4c8d0}summary{cursor:pointer}
+</style></head><body>
+<b>ContentForge</b>
+<p>Open an Instagram profile. Scroll the profile grid to load more posts and Reels. Collect as often as you like; duplicates are removed.</p>
+<button id="scan">Collect visible Instagram links</button>
+<div id="status"></div>
+<details id="setup"><summary>Bridge token</summary>
+<p>Paste the token from ContentForge → Add content → <i>Bridge token for the extension</i>. It stays in this browser only.</p>
+<input id="token" type="password" placeholder="paste the bridge token" autocomplete="off">
+<button id="save" class="small">Save token</button>
+</details>
+<script src="popup.js"></script></body></html>

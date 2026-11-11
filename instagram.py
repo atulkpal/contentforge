@@ -5,6 +5,8 @@ import json, re, shutil, subprocess, time, os, uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
+from redact import redact
+
 ROOT = Path(__file__).resolve().parent
 DATA_ROOT = ROOT / "data"
 DOWNLOAD_ROOT = ROOT / "downloads"
@@ -394,7 +396,7 @@ def download_instagram(asset: dict, use_chrome_cookies: bool = False, cookies_fi
     except subprocess.TimeoutExpired as exc:
         with log_path.open("a", encoding="utf-8") as log:
             log.write(f"\n[{started}] TIMEOUT shortcode={shortcode} url={asset['source_url']}\n")
-            log.write(str(exc) + "\n")
+            log.write(redact(str(exc)) + "\n")
         raise InstagramError(f"Instagram download timed out for {shortcode}.") from exc
 
     # Log each attempt so future failures can be diagnosed without screenshots.
@@ -404,9 +406,9 @@ def download_instagram(asset: dict, use_chrome_cookies: bool = False, cookies_fi
         log.write(f"Command: gallery-dl --directory {target} --filename {filename_format} --write-metadata [URL]\n")
         log.write(f"Exit code: {proc.returncode}\n")
         if proc.stdout:
-            log.write("--- stdout ---\n" + proc.stdout[-12000:] + "\n")
+            log.write("--- stdout ---\n" + redact(proc.stdout[-12000:]) + "\n")
         if proc.stderr:
-            log.write("--- stderr ---\n" + proc.stderr[-12000:] + "\n")
+            log.write("--- stderr ---\n" + redact(proc.stderr[-12000:]) + "\n")
 
     created = [
         p for p in target.rglob("*")

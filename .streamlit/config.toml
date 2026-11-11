@@ -1,0 +1,12 @@
+# ContentForge runs on this PC only.
+[server]
+# Listen on this machine only: the UI can delete the library and start
+# downloads, and it has no login. Without this, Streamlit listens on every
+# network interface and anyone on the same Wi-Fi could open it.
+address = "localhost"
+port = 8501
+
+[browser]
+# No usage statistics are sent to Streamlit ("no telemetry").
+gatherUsageStats = false
+serverAddress = "localhost"
