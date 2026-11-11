@@ -71,9 +71,9 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 
 ## Phase 6 — Public release
 
-- [~] **24. First-run config** — `data/config.json`, Settings field, no hardcoded spreadsheet ID · M — 2026-11-12: ID read from `data/config.json` / `CONTENTFORGE_SPREADSHEET_ID`, removed from the code; Settings field still to do
-- [ ] **25. Onboarding docs** — Google Cloud, OAuth, sheet setup, extension, Chrome profile, troubleshooting · M
-- [ ] **26. Security pass** — bridge token, cookie permissions, log redaction, full-history secret scan · M
+- [x] **24. First-run config** — `data/config.json`, Settings field, no hardcoded spreadsheet ID · M — `config.py` (re-read on change, no restart); Settings link/ID field with validation and a 3-step checklist; worker follows the config each pass; fresh-clone test: all five pages render, worker runs with Sheets off
+- [x] **25. Onboarding docs** — Google Cloud, OAuth, sheet setup, extension, Chrome profile, troubleshooting · M — `docs/setup.md` walkthrough with a check per step; `docs/troubleshooting.md` covers every user-facing message (enforced by `tests/test_docs_messages.py`); screenshots not included; second-PC walkthrough still to do
+- [x] **26. Security pass** — bridge token, cookie permissions, log redaction, full-history secret scan · M — bridge token-gated (live: 403, nothing written); dead scan endpoints and extension polling removed; UI bound to localhost, Streamlit telemetry off; `redact.py` on both logs; credential file names ignored anywhere; history: no real credential in 37 commits (gitleaks blocked for the agent; command in SECURITY.md); ACL finding: `CodexSandboxUsers` can read `data/` via the parent `projects` folder
 - [~] **27. Publish** — GitHub repo, `v2.1.0` tag, release notes with backup warning · S — 2026-11-12: history scrubbed (spreadsheet ID, Gmail author, creator handles, post IDs; backup bundle + mapping in `backups/`), pushed to **private** `atulkpal/contentforge`, CI green; going public, tag and notes still to do
 
 **Checkpoint G** — fresh clone works per README · no secrets in history · user approves going public
