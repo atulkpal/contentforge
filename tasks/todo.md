@@ -51,15 +51,15 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 - [x] **16. Heartbeat status + error attribution** — `STALLED`, resume, correct row gets the error · S — reaped tasks become `STALLED` on their own row; orphaned leases reclaimed on the first pass (lock proves no other worker); `Worker Status`/`Last Message` written only on change; 6 tests + live `taskkill /F` test (STALLED → IMPORTED, one asset)
 - [~] **17. Launchers** — worker + UI batch file, logon Scheduled Task, uninstall notes · S — `run_contentforge.bat` starts worker then UI; `install_scheduled_task.ps1` (+ `-Uninstall`) written and parse-checked; double-launch refused live; UI legacy poller idles while a worker is alive. **User to run the installer and do the reboot test** (registering was blocked for the agent as a persistence change)
 
-**Checkpoint D** — phone-issued DISCOVER + DOWNLOAD completes with UI closed · restart resumes · one instance only
+**Checkpoint D** — phone-issued DISCOVER + DOWNLOAD completes with UI closed · restart resumes · one instance only · 2026-11-12: phone DISCOVER→DOWNLOAD for `creator_k` (2/2) and `creator_g` (12/12) via the worker; kill/restart and double-launch verified; **logon task install + reboot test still with the user**
 
 ## Phase 4 — Front end
 
-- [ ] **18. UI enqueues tasks** — no `download_asset` left in `app.py` · M
-- [ ] **19. Operations panel** — worker state, queue, current task, last error, restart; remove polling fragment; fix batch-size card · M
-- [ ] **20. Library read path** — one query, existing caches, timed on 743 rows · S
+- [x] **18. UI enqueues tasks** — no `download_asset` left in `app.py` · M — Downloads/Retry/Discover queue tasks (`core/ui_tasks.py`); live task table from SQLite; legacy INBOX poller deleted (159 lines)
+- [x] **19. Operations panel** — worker state, queue, current task, last error, restart; remove polling fragment; fix batch-size card · M — System panel on Overview with Start/Stop/Restart (tested live); zero Google calls from all five pages (trapped); batch size comes from the worker heartbeat
+- [x] **20. Library read path** — one query, existing caches, timed on 743 rows · S — one cached metadata build keyed by a library signature: warm render 0.67 s → 0.19 s on 779 rows, identical results for three filter combinations
 
-**Checkpoint E** — five pages work with worker up and down · zero Sheets calls from the UI
+**Checkpoint E** — five pages work with worker up and down · zero Sheets calls from the UI · 2026-11-12: all five pages render with the worker online and offline, 0 Google calls trapped; Library timing recorded
 
 ## Phase 5 — Row isolation, live
 

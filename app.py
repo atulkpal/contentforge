@@ -1,5 +1,6 @@
 import html
 import json
+import os
 import re
 from pathlib import Path
 from datetime import datetime
@@ -18,26 +19,153 @@ st.set_page_config(
 
 from database import (
     initialize, add_asset, get_assets, get_stats,
-    get_queued_assets, get_failed_assets, update_asset_status,
-    delete_asset, delete_creator_assets, delete_queued_assets, update_asset_identity
+    get_queued_assets, get_failed_assets, delete_asset, delete_creator_assets, delete_queued_assets
 )
-from discovery import discover_url, DiscoveryError
-from downloader import download_asset
+import task_store
+import worker as worker_process
+from core import ui_tasks, worker_requests
 from creator_identity import owner_of, coauthor_names
 from core.library import format_options, instagram_card_summary, media_format
 from core.acquisition import (
-    discover_source, import_items, select_assets, download_one,
     reconcile_downloaded_creators,
 )
 from instagram_bridge import start_bridge, read_inbox, clear_inbox
-from instagram import is_profile_url, request_automatic_profile_scan, get_browser_state, clear_browser_results
-from sheets_sync import (sync_catalogue, CLIENT_FILE, TOKEN_FILE, SPREADSHEET_ID, get_inbox_rows, update_inbox_row, get_delete_requests, mark_delete_request, get_control, set_control_status, get_settings, _content_id, _metadata)
+from sheets_sync import (CLIENT_FILE, TOKEN_FILE, SPREADSHEET_ID, _content_id, _metadata)
 
 ROOT = Path(__file__).resolve().parent
 DOWNLOAD_ROOT = ROOT / "downloads"
 initialize()
 bridge_ok = start_bridge()
 delete_notice = st.session_state.pop("contentforge_delete_notice", None)
+
+# ---------- Worker helpers ----------
+def read_heartbeat():
+    try:
+        return json.loads(worker_process.HEARTBEAT_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def start_worker():
+    """Start a detached worker; its lock makes a duplicate exit at once."""
+    import subprocess
+    import sys
+    exe = Path(sys.executable)
+    pythonw = exe.with_name("pythonw.exe")
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(
+        [str(pythonw if pythonw.is_file() else exe), str(ROOT / "worker.py")],
+        cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True,
+    )
+
+
+def worker_banner():
+    if worker_process.worker_alive():
+        return
+    left, right = st.columns([3, 1])
+    left.warning("The background worker is not running. Queued work waits until it starts.")
+    if right.button("Start worker", key="start_worker_banner", use_container_width=True):
+        start_worker()
+        st.toast("Starting the worker…")
+        time.sleep(2)
+        st.rerun()
+
+
+def stop_worker() -> bool:
+    """Stop the running worker. Its task is resumed by the next worker."""
+    import signal
+    beat = read_heartbeat()
+    pid = beat.get("pid")
+    if not pid or not worker_process.pid_alive(pid):
+        return False
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError:
+        return False
+    for _ in range(20):
+        if not worker_process.pid_alive(pid):
+            return True
+        time.sleep(0.25)
+    return not worker_process.pid_alive(pid)
+
+
+@st.fragment(run_every="5s")
+def operations_panel():
+    """Worker health from its heartbeat file. Reads local files and SQLite only."""
+    beat = read_heartbeat()
+    online = worker_process.worker_alive()
+    try:
+        age = max(0, int(time.time() - float(beat.get("updated_at_epoch") or 0))) if beat else None
+    except (TypeError, ValueError):
+        age = None
+    current = None
+    if online and beat.get("current_task"):
+        current = task_store.get_task(beat["current_task"])
+    status = str(beat.get("status") or "—").upper() if online else "OFFLINE"
+    st.markdown('<div class="section-kicker">SYSTEM · BACKGROUND WORKER</div>', unsafe_allow_html=True)
+    c1, c2, c3, c4 = st.columns(4)
+    with c1: metric_card("WORKER", "ONLINE" if online else "OFFLINE", "lime" if online else "coral")
+    with c2: metric_card("STATE", status, "blue")
+    with c3: metric_card("QUEUE", ui_tasks.active_count(), "")
+    with c4: metric_card("HEARTBEAT", f"{age}s ago" if age is not None and beat else "never", "")
+    if current:
+        st.caption(f"Now running: {current['command']} · {current['source_url'][:120]} · {current.get('result') or ''}")
+    if beat.get("last_error"):
+        st.caption(f"Last error: {str(beat['last_error'])[:300]}")
+    if not online:
+        st.caption("Queued work waits until the worker starts. The logon task or run_contentforge.bat starts it automatically.")
+    left, right = st.columns(2)
+    if online:
+        if left.button("Restart worker", key="ops_restart", use_container_width=True,
+                       help="Stops the worker between steps; the task it was running is resumed."):
+            stop_worker()
+            start_worker()
+            st.toast("Worker restarting…")
+            time.sleep(2)
+            st.rerun()
+        if right.button("Stop worker", key="ops_stop", use_container_width=True):
+            stop_worker()
+            st.rerun()
+    elif left.button("Start worker", key="ops_start", type="primary", use_container_width=True):
+        start_worker()
+        st.toast("Starting the worker…")
+        time.sleep(2)
+        st.rerun()
+
+
+TASK_STATUS_LABEL = {
+    "RECEIVED": "Queued", "QUEUED": "Queued", "RUNNING": "Running", "STALLED": "Resuming",
+    "DONE": "Done", "FAILED": "Failed", "CANCELLED": "Cancelled", "PARKED": "Needs attention",
+    "SUPERSEDED": "Replaced",
+}
+
+
+@st.fragment(run_every="5s")
+def task_panel(limit=10):
+    """Recent tasks from SQLite. Refreshes itself; never calls Google."""
+    tasks = ui_tasks.recent_tasks(limit)
+    active = sum(1 for t in tasks if t["status"] in ui_tasks.ACTIVE)
+    previous = st.session_state.get("task_panel_active")
+    st.session_state["task_panel_active"] = active
+    st.markdown(f'<div class="section-kicker">TASKS · {active} ACTIVE</div>', unsafe_allow_html=True)
+    if not tasks:
+        st.caption("No tasks yet. Downloads and discoveries you start appear here.")
+        return
+    st.dataframe(pd.DataFrame([{
+        "Command": t["command"],
+        "From": f"Sheet row {t['sheet_row']}" if t.get("sheet_row") else "This app",
+        "Source": t["source_url"],
+        "Status": TASK_STATUS_LABEL.get(t["status"], t["status"]),
+        "Progress": (t.get("error") if t["status"] == "FAILED" else t.get("result")) or "",
+        "Updated": t.get("updated_at") or "",
+    } for t in tasks]), hide_index=True, use_container_width=True)
+    # When work finishes, refresh the whole page so queue counts follow.
+    if previous and active < previous:
+        st.rerun(scope="app")
+
 
 # ---------- Data helpers ----------
 def parse_json(value):
@@ -105,16 +233,49 @@ def metadata_for(asset):
     return merged
 
 
+def _library_signature(assets) -> str:
+    """Cheap fingerprint of everything ``metadata_for`` depends on.
+
+    Row fields that change on import, download or creator repair, plus the
+    mtime of every creator folder (a new sidecar changes its folder's mtime).
+    """
+    import hashlib
+    digest = hashlib.blake2b(digest_size=16)
+    folders = set()
+    for asset in assets:
+        raw = asset.get("metadata_json") or ""
+        digest.update(repr((
+            asset["id"], asset.get("file_path"), asset.get("status"),
+            asset.get("creator"), asset.get("platform"), len(raw), hash(raw),
+        )).encode())
+        folders.add(DOWNLOAD_ROOT / (asset.get("platform") or "Unknown") / (asset.get("creator") or "Unknown Creator"))
+    for folder in sorted(folders):
+        try:
+            digest.update(f"{folder}:{folder.stat().st_mtime_ns}".encode())
+        except OSError:
+            digest.update(f"{folder}:-".encode())
+    return digest.hexdigest()
+
+
+@st.cache_resource(max_entries=2, show_spinner=False)
+def _library_metas_for(signature, _assets):
+    # One cached call for the whole library instead of one per asset: hashing
+    # 779 cache keys cost more than the work they saved (Task 20).
+    return {asset["id"]: metadata_for(asset) for asset in _assets}
+
+
+def library_metas(assets):
+    """``{asset id: merged metadata}``. Read-only: the dict is shared between reruns."""
+    return _library_metas_for(_library_signature(assets), assets)
+
+
 # Reconcile downloaded Instagram identities once per Streamlit server process.
 # Previously this filesystem walk ran on every widget interaction / rerun.
 @st.cache_resource(show_spinner=False)
 def reconcile_instagram_creators_once():
     repair_pending = reconcile_downloaded_creators()
     if repair_pending and TOKEN_FILE.exists():
-        try:
-            sync_catalogue(get_assets())
-        except Exception as sync_error:
-            print(f"ContentForge creator repair Sheets sync pending: {sync_error}")
+        worker_requests.request_full_sync("creator repair")
     return repair_pending
 
 _creator_repair_pending = reconcile_instagram_creators_once()
@@ -254,175 +415,14 @@ def clean_text(value, limit=100):
     return html.escape(re.sub(r"\s+", " ", str(value or "")).strip()[:limit])
 
 def sync_sheets_if_connected():
-    """Best-effort outbound sync after local catalogue mutations."""
-    if not TOKEN_FILE.exists():
-        return
-    try:
-        sync_catalogue(get_assets())
-    except Exception as exc:
-        st.warning(f"Local change saved, but Google Sheets sync is pending: {exc}")
+    """Ask the worker to mirror the catalogue after a local change.
 
-
-@st.fragment(run_every="30s")
-def poll_google_inbox():
-    """Poll Sheets commands while the ContentForge Streamlit session is open.
-
-    Downloads are cooperative: PAUSE/STOP/CANCEL are checked between files.
-    An active yt-dlp/gallery-dl call is allowed to finish safely.
+    The UI never calls Google itself; the worker syncs on its next idle pass.
     """
-    if not TOKEN_FILE.exists():
-        return
-    # The detached worker owns the INBOX (Phase 3). This legacy poller writes
-    # by row number, so it must never run alongside it; Task 18 removes it.
-    import worker as _worker
-    if _worker.worker_alive():
-        return
-    try:
-        settings = get_settings()
-        control = get_control()
-        global_command = str(control.get("Global Command", "RUN")).strip().upper() or "RUN"
-        if global_command not in {"RUN", "PAUSE", "STOP"}:
-            global_command = "RUN"
-        if global_command in {"PAUSE", "STOP"}:
-            set_control_status("PAUSED" if global_command == "PAUSE" else "STOPPED", "No new downloads will start; active file is allowed to finish.")
-        inbox = get_inbox_rows()
-        # Complete asynchronous profile scans requested from the remote Sheet.
-        browser_state = get_browser_state()
-        for pending in inbox:
-            if str(pending.get("Status", "")).upper() == "DISCOVERING" and is_profile_url(str(pending.get("Source URL", ""))):
-                if browser_state.get("status") == "scanned":
-                    found = browser_state.get("result") or []
-                    imported = import_items(found)
-                    update_inbox_row(pending["row"], "IMPORTED" if found else "FAILED",
-                                     f"Profile scan complete: {len(found)} links · {imported['added']} new · {imported['skipped']} duplicates" if found else browser_state.get("message", "No accessible media links found."),
-                                     ", ".join(imported["ids"])[:45000], command="")
-                    sync_sheets_if_connected()
-                    # Acknowledge the result so the dedicated worker can close
-                    # this profile tab/window without losing the scan payload.
-                    clear_browser_results()
-                    browser_state = {"status":"ready"}
-                elif browser_state.get("status") in {"error", "login_required"} or (
-                    browser_state.get("status") == "ready" and str(browser_state.get("message","")).startswith("No media links found")
-                ):
-                    update_inbox_row(pending["row"], "FAILED", browser_state.get("message","Instagram browser scan failed.")[:500], pending.get("Content IDs",""), command="")
-                    browser_state = {"status":"ready"}
-        for item in inbox:
-            command = str(item.get("Command", "")).strip().upper()
-            url = str(item.get("Source URL", "")).strip()
-            content_ids_text = str(item.get("Content IDs", ""))
+    if TOKEN_FILE.exists():
+        worker_requests.request_full_sync("catalogue changed in the UI")
 
-            if command == "DISCOVER":
-                if not url:
-                    update_inbox_row(item["row"], "FAILED", "Source URL is empty", content_ids_text, command="")
-                    continue
-                update_inbox_row(item["row"], "DISCOVERING", "Discovering source…", content_ids_text, command="")
-                try:
-                    if is_profile_url(url) and "instagram.com" in url.lower():
-                        browser_state = request_automatic_profile_scan(url, limit=50)
-                        update_inbox_row(item["row"], "DISCOVERING",
-                                         browser_state.get("message", "Automatic Instagram profile collection started on this PC."),
-                                         content_ids_text, command="")
-                        continue
-                    found = discover_source(url, 500)
-                    imported = import_items(found)
-                    update_inbox_row(item["row"], "IMPORTED", f"Discovered {len(found)} · {imported['added']} new · {imported['skipped']} already catalogued", ", ".join(imported["ids"])[:45000], command="")
-                    sync_sheets_if_connected()
-                except Exception as exc:
-                    update_inbox_row(item["row"], "FAILED", str(exc)[:500], content_ids_text, command="")
-                continue
 
-            if command == "CANCEL":
-                update_inbox_row(item["row"], "CANCELLED", "Source cancelled. Completed files are retained; unfinished items remain queued.", content_ids_text, command="")
-                continue
-            if command == "RETRY":
-                command = "DOWNLOAD"
-                content_ids_text = content_ids_text
-            if command != "DOWNLOAD":
-                continue
-            if global_command != "RUN":
-                update_inbox_row(item["row"], "PAUSED" if global_command == "PAUSE" else "STOPPED", "Global control is " + global_command + ". Set CONTROL to RUN to continue.", content_ids_text, command="DOWNLOAD")
-                continue
-            if not url:
-                update_inbox_row(item["row"], "FAILED", "Source URL is empty", content_ids_text, command="")
-                continue
-            try:
-                raw_ids = [x.strip() for x in content_ids_text.split(",") if x.strip()]
-                assets = get_assets()
-                selected = select_assets(assets, raw_ids)
-                if not selected:
-                    found = discover_source(url, 500)
-                    imported = import_items(found)
-                    assets = get_assets()
-                    raw_ids = imported["ids"]
-                    selected = select_assets(assets, raw_ids)
-                    content_ids_text = ", ".join(raw_ids)[:45000]
-                # RETRY requeues failed items; normal DOWNLOAD preserves completed items.
-                if str(item.get("Command", "")).strip().upper() == "RETRY":
-                    for asset in selected:
-                        if str(asset.get("status", "")).lower() == "failed":
-                            update_asset_status(asset["id"], "Queued", error=None)
-                    selected = get_assets()
-                    selected_ids = {a["id"] for a in selected if str(a.get("extractor_id") or a.get("source_url") or "") in set(raw_ids)}
-                    selected = [a for a in selected if a["id"] in selected_ids]
-                remaining = [a for a in selected if str(a.get("status") or "").lower() == "queued"]
-                if not remaining:
-                    update_inbox_row(item["row"], "DOWNLOADED", f"All {len(selected)} item(s) already downloaded", content_ids_text, command="")
-                    continue
-                batch = remaining[:settings["batch_size"]]
-                update_inbox_row(item["row"], "DOWNLOADING", f"Processing batch of {len(batch)} · configured batch size {settings['batch_size']}", content_ids_text, command="DOWNLOAD")
-                # Visible progress is rendered inside this Streamlit fragment, so
-                # remote Sheet-triggered downloads are visible in the same app UI.
-                download_progress = st.progress(0, text=f"Preparing remote batch · 0/{len(batch)}")
-                download_status = st.empty()
-                completed_in_batch = 0
-                for asset_index, asset in enumerate(batch, 1):
-                    display_name = str(asset.get("title") or asset.get("extractor_id") or f"Asset {asset.get('id')}")
-                    download_status.info(f"Remote download {asset_index}/{len(batch)} · {display_name} · preparing")
-                    download_progress.progress((asset_index - 1) / len(batch),
-                                               text=f"Starting {asset_index}/{len(batch)}")
-                    # Re-read row and global control before each file. Never kill a downloader mid-write.
-                    live_row = next((r for r in get_inbox_rows() if r["row"] == item["row"]), None)
-                    if live_row and str(live_row.get("Command", "")).strip().upper() == "CANCEL":
-                        update_inbox_row(item["row"], "CANCELLED", "Cancelled between files; completed downloads are retained and remaining items stay queued.", content_ids_text, command="")
-                        break
-                    live_control = str(get_control().get("Global Command", "RUN")).strip().upper()
-                    if live_control != "RUN":
-                        set_control_status("PAUSED" if live_control == "PAUSE" else "STOPPED", "Stopped between files; remaining work is preserved.")
-                        update_inbox_row(item["row"], "PAUSED" if live_control == "PAUSE" else "STOPPED", "Stopped between files; remaining items remain queued.", content_ids_text, command="DOWNLOAD")
-                        break
-                    download_status.info(f"Remote download {asset_index}/{len(batch)} · {display_name} · downloading")
-                    path, error = download_one(asset)
-                    if error is not None:
-                        download_status.warning(f"Remote download {asset_index}/{len(batch)} · {display_name} · failed: {str(error)[:220]}")
-                    completed_in_batch += 1
-                    download_progress.progress(completed_in_batch / len(batch),
-                                               text=f"Processed {completed_in_batch}/{len(batch)} remote downloads")
-                    # Polite pacing: avoid hammering Instagram/YouTube and reduce
-                    # transient TLS resets during subsequent Sheet synchronization.
-                    if completed_in_batch < len(batch):
-                        time.sleep(2.0)
-                download_status.success(f"Remote batch finished · {completed_in_batch}/{len(batch)} files processed")
-                refreshed = get_assets(); selected_ids = {a["id"] for a in selected}
-                refreshed_selected = [a for a in refreshed if a["id"] in selected_ids]
-                downloaded = sum(1 for a in refreshed_selected if str(a.get("status", "")).lower() == "downloaded")
-                failed = sum(1 for a in refreshed_selected if str(a.get("status", "")).lower() == "failed")
-                pending = sum(1 for a in refreshed_selected if str(a.get("status", "")).lower() == "queued")
-                if pending:
-                    new_status = "DOWNLOADING" if global_command == "RUN" else "PAUSED"
-                    result = f"Downloaded {downloaded}/{len(selected)} · {pending} remaining · {failed} failed"
-                    next_command = "DOWNLOAD"
-                elif failed:
-                    new_status, result, next_command = "FAILED", f"Downloaded {downloaded}/{len(selected)} · {failed} failed", ""
-                else:
-                    new_status, result, next_command = "DOWNLOADED", f"Downloaded {downloaded}/{len(selected)} successfully", ""
-                update_inbox_row(item["row"], new_status, result, content_ids_text, command=next_command)
-                sync_sheets_if_connected()
-            except Exception as exc:
-                update_inbox_row(item["row"], "FAILED", str(exc)[:500], content_ids_text, command="")
-    except Exception as exc:
-        st.caption(f"Google Sheets command poll: {exc}")
-
-poll_google_inbox()
 
 
 # ---------- Visual system ----------
@@ -602,6 +602,8 @@ if page == "Overview":
       <div class="hero-sub">A local-first command centre for discovering, acquiring and organising video content from Instagram and YouTube.</div>
     </div>
     """, unsafe_allow_html=True)
+    operations_panel()
+    st.write("")
     stats = get_stats()
     cols = st.columns(4)
     metrics = [
@@ -680,7 +682,7 @@ elif page == "Library":
             st.rerun()
     else:
         df = pd.DataFrame(assets)
-        metas = {asset["id"]: metadata_for(asset) for asset in assets}
+        metas = library_metas(assets)
         owner_names = {owner_of(asset) for asset in assets}
         collaborator_names = {name for meta in metas.values() for name in coauthor_names(meta)}
         f1, f2, f3, f4, f5 = st.columns([2, 1, 1, 1, 1])
@@ -818,15 +820,17 @@ elif page == "Library":
 
 # ---------- Downloads ----------
 elif page == "Downloads":
-    page_header("THE ACQUISITION STATION", "Queue it. Batch it. Own it.", "Downloads run locally and sequentially. Each batch finishes before you start the next.")
+    page_header("THE ACQUISITION STATION", "Queue it. Batch it. Own it.", "The background worker downloads in batches. Close this tab any time; queued work carries on.")
     queued = get_queued_assets()
     failed = get_failed_assets()
+    worker_batch = read_heartbeat().get("batch_size")
     c1, c2, c3 = st.columns(3)
     with c1: metric_card("WAITING IN QUEUE", len(queued), "blue")
     with c2: metric_card("FAILED / RETRY", len(failed), "coral")
-    with c3: metric_card("BATCH SIZE", st.session_state.get("batch_size", 10), "lime")
-    st.write("")
-    batch_size = st.number_input("ITEMS PER BATCH", min_value=1, max_value=50, value=10, step=1, key="batch_size")
+    with c3: metric_card("BATCH SIZE", worker_batch or "—", "lime")
+    st.caption("Batch size is set in the Google Sheet (INBOX → Batch Size); the worker applies it.")
+    worker_banner()
+    batch_size = int(worker_batch or 0)
     qtab, ftab = st.tabs([f"QUEUE · {len(queued)}", f"FAILED · {len(failed)}"])
     with qtab:
         queue_widget_version = st.session_state.get("queue_widget_version", 0)
@@ -852,7 +856,8 @@ elif page == "Downloads":
                 }, key=editor_key
             )
             selected_ids = edited_queue.loc[edited_queue["Select"], "id"].astype(int).tolist()
-            st.caption(f"{len(selected_ids)} selected · {len(queued) - len(selected_ids)} unselected · Batch cap {int(batch_size)}")
+            st.caption(f"{len(selected_ids)} selected · {len(queued) - len(selected_ids)} unselected"
+                       + (f" · the worker downloads {batch_size} per pass" if batch_size else ""))
             remove_confirm = st.checkbox("I confirm I want to remove the selected items from the queue", key=remove_confirm_key, disabled=not selected_ids)
             if st.button(f"✕  Remove selected from queue ({len(selected_ids)})", disabled=not selected_ids or not remove_confirm, use_container_width=True):
                 removed = delete_queued_assets(selected_ids)
@@ -877,38 +882,23 @@ elif page == "Downloads":
 
     a, b = st.columns(2)
     with a:
-        start = st.button("↓  Download selected batch", type="primary", disabled=not selected_ids, use_container_width=True)
+        start = st.button(f"↓  Download selected ({len(selected_ids)})", type="primary", disabled=not selected_ids, use_container_width=True)
     with b:
-        retry = st.button("↻  Retry failed batch", disabled=not failed, use_container_width=True)
-    if start or retry:
-        if retry:
-            retry_ids = st.multiselect("Select failed items to retry (empty = none)", [x["id"] for x in failed], default=[x["id"] for x in failed], format_func=lambda x: next((f"#{x} · {a.get('title') or 'Untitled'}" for a in failed if a["id"] == x), str(x)))
-            items = [x for x in failed if x["id"] in retry_ids][:int(batch_size)]
-        else:
-            items = [x for x in queued if x["id"] in selected_ids][:int(batch_size)]
-        if not items:
-            st.warning("No items selected for this batch.")
-        else:
-            progress = st.progress(0, text="Starting batch…")
-            for i, asset in enumerate(items, 1):
-                if (asset.get("platform") or "").lower() == "unknown" and ("youtube.com" in (asset.get("source_url") or "") or "youtu.be" in (asset.get("source_url") or "")):
-                    asset["platform"] = "YouTube"
-                    if not asset.get("creator") or asset.get("creator") == "Unknown Creator":
-                        asset_meta = parse_json(asset.get("metadata_json"))
-                        asset["creator"] = asset_meta.get("channel") or asset_meta.get("uploader") or "Unknown Creator"
-                    update_asset_identity(asset["id"], platform="YouTube", creator=asset.get("creator"))
-                update_asset_status(asset["id"], "In Progress", error=None)
-                try:
-                    path = download_asset(asset, instagram_browser_cookies=False, instagram_cookies_file=None)
-                    update_asset_status(asset["id"], "Downloaded", file_path=path, error=None)
-                    st.success(f"Downloaded · {asset.get('title') or asset['id']}")
-                except Exception as exc:
-                    update_asset_status(asset["id"], "Failed", error=str(exc)[:3000])
-                    st.error(f"Failed · {asset.get('title') or asset['id']}: {exc}")
-                progress.progress(i / len(items), text=f"Processed {i}/{len(items)}")
-            sync_sheets_if_connected()
-            st.success(f"Batch complete: {len(items)} processed.")
-            st.rerun()
+        retry = st.button(f"↻  Retry all failed ({len(failed)})", disabled=not failed, use_container_width=True)
+    if start:
+        task_id = ui_tasks.enqueue_download(selected_ids)
+        st.session_state["queue_notice"] = (
+            f"Queued {len(selected_ids)} item(s) for download (task {task_id[:8]}). "
+            "The worker runs it in the background; you can close this tab."
+        ) if task_id else "None of the selected items could be found."
+        st.session_state["queue_widget_version"] = st.session_state.get("queue_widget_version", 0) + 1
+        st.rerun()
+    if retry:
+        task_id = ui_tasks.enqueue_retry([x["id"] for x in failed])
+        st.session_state["queue_notice"] = f"Queued {len(failed)} failed item(s) for retry (task {task_id[:8] if task_id else '—'})."
+        st.rerun()
+    st.write("")
+    task_panel()
 
 # ---------- Add content ----------
 elif page == "Add content":
@@ -943,17 +933,11 @@ elif page == "Add content":
         url = st.text_input("YOUTUBE SOURCE URL", placeholder="https://www.youtube.com/@creator/shorts")
         limit = st.number_input("MAXIMUM ITEMS TO CATALOGUE", 1, 500, 50, 10)
         if st.button("Discover YouTube content", type="primary", disabled=not url.strip(), use_container_width=True):
-            with st.spinner("Discovering accessible content…"):
-                try:
-                    found = discover_url(url.strip(), int(limit), False, None)
-                    added = sum(1 for item in found if add_asset(item))
-                    sync_sheets_if_connected()
-                    st.success(f"Discovered {len(found)} entries · {added} new items added.")
-                except DiscoveryError as exc:
-                    st.error(str(exc))
-                except Exception as exc:
-                    st.exception(exc)
+            task_id = ui_tasks.enqueue_discover(url.strip(), int(limit))
+            st.success(f"Queued discovery (task {task_id[:8]}). New items appear in the Library when the worker finishes.")
         st.caption("Discovery limits apply to the current scan. Re-running a source may return already catalogued items.")
+        worker_banner()
+        task_panel(limit=5)
 
 # ---------- Settings ----------
 elif page == "Settings":
@@ -968,55 +952,71 @@ elif page == "Settings":
         st.success("Google authorization token found on this PC.")
     else:
         st.info("Google authorization has not been completed on this PC yet.")
-    if st.button("Connect Google / Sync full catalogue", type="primary", use_container_width=True):
-        try:
-            with st.spinner("Opening Google authorization if needed, then syncing catalogue…"):
-                result = sync_catalogue(get_assets())
-            st.success(f"Sync complete · {result['total']} records checked · ALL CONTENT: {result['master_added']} added, {result['master_updated']} updated · Creator tabs: {result['creator_tabs']}.")
-        except Exception as exc:
-            st.error(f"Google Sheets sync failed: {exc}")
+    if not TOKEN_FILE.exists():
+        # The one Google call the UI still makes: the first sign-in, started by you.
+        if st.button("Connect Google account", type="primary", use_container_width=True):
+            try:
+                with st.spinner("Complete the Google sign-in in the browser window that opens…"):
+                    from sheets_sync import _service
+                    _service()
+                worker_requests.request_full_sync("first connection")
+                st.success("Connected. The worker mirrors the full catalogue on its next pass.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Google sign-in failed: {exc}")
+    else:
+        pending_sync = worker_requests.full_sync_requested()
+        if st.button("Sync full catalogue", type="primary", use_container_width=True, disabled=pending_sync is not None):
+            worker_requests.request_full_sync("Settings button")
+            st.rerun()
+        if pending_sync is not None:
+            st.caption("Full sync queued; the worker runs it when the queue is idle.")
+
+    beat = read_heartbeat()
     if TOKEN_FILE.exists():
         st.markdown("### SHEET → LOCAL DELETION REQUESTS")
-        st.caption("In ALL CONTENT, set Sheet Action to DELETE REQUESTED. ContentForge will ask for confirmation before deleting the local record and media.")
-        try:
-            pending_deletes = get_delete_requests()
-            if not pending_deletes:
-                st.caption("No pending deletion requests.")
-            for request in pending_deletes:
-                match = next((a for a in get_assets() if _content_id(a, _metadata(a)) == str(request["content_id"])), None)
-                if not match:
-                    st.warning(f"{request['content_id']} is not present in the local catalogue.")
-                    if st.button("Clear stale request", key=f"clear_sheet_delete_{request['row']}"):
-                        mark_delete_request(request["row"], "NOT FOUND LOCALLY")
-                        st.rerun()
-                    continue
-                with st.container(border=True):
-                    st.write(f"**{request['title']}** · {request['creator']} · {request['content_id']}")
-                    st.caption(request.get("url", ""))
-                    confirm_sheet_delete = st.checkbox("I confirm deletion of this catalogue entry and its local media", key=f"confirm_sheet_delete_{request['row']}")
-                    cdel, ckeep = st.columns(2)
-                    if cdel.button("Confirm delete", key=f"do_sheet_delete_{request['row']}", disabled=not confirm_sheet_delete, type="primary"):
-                        remove_local_asset_files(match)
-                        delete_asset(match["id"])
-                        mark_delete_request(request["row"], "CONFIRMED DELETED")
-                        sync_sheets_if_connected()
-                        st.success("Local record and media deleted; catalogue synced.")
-                        st.rerun()
-                    if ckeep.button("Cancel request", key=f"cancel_sheet_delete_{request['row']}"):
-                        mark_delete_request(request["row"], "DELETE CANCELLED")
-                        st.rerun()
-        except Exception as exc:
-            st.warning(f"Could not check Sheet deletion requests: {exc}")
+        st.caption("In ALL CONTENT, set Sheet Action to DELETE REQUESTED. The worker checks every 5 minutes; you confirm each deletion here.")
+        listing = worker_requests.delete_requests()
+        checked = listing.get("checked_at")
+        st.caption(
+            f"Last checked {time.strftime('%Y-%m-%d %H:%M', time.localtime(float(checked)))}"
+            if checked else "Not checked yet: the worker reads the Sheet once it is running."
+        )
+        if checked and not listing["requests"]:
+            st.caption("No pending deletion requests.")
+        local_by_content_id = {str(_content_id(a, _metadata(a))): a for a in get_assets()} if listing["requests"] else {}
+        for request in listing["requests"]:
+            content_id = str(request["content_id"])
+            match = local_by_content_id.get(content_id)
+            key = f"sheet_delete_{content_id}"
+            if not match:
+                st.warning(f"{content_id} is not present in the local catalogue.")
+                if st.button("Clear stale request", key=f"clear_{key}"):
+                    worker_requests.decide_delete(content_id, "NOT FOUND LOCALLY")
+                    st.rerun()
+                continue
+            with st.container(border=True):
+                st.write(f"**{request['title']}** · {request['creator']} · {content_id}")
+                st.caption(request.get("url", ""))
+                confirm_sheet_delete = st.checkbox("I confirm deletion of this catalogue entry and its local media", key=f"confirm_{key}")
+                cdel, ckeep = st.columns(2)
+                if cdel.button("Confirm delete", key=f"do_{key}", disabled=not confirm_sheet_delete, type="primary"):
+                    remove_local_asset_files(match)
+                    delete_asset(match["id"])
+                    worker_requests.decide_delete(content_id, "CONFIRMED DELETED")
+                    sync_sheets_if_connected()
+                    st.success("Local record and media deleted; the worker updates the Sheet.")
+                    st.rerun()
+                if ckeep.button("Cancel request", key=f"cancel_{key}"):
+                    worker_requests.decide_delete(content_id, "DELETE CANCELLED")
+                    st.rerun()
     st.caption("First place your downloaded OAuth JSON at data/google_oauth_client.json. The authorization token stays locally in data/google_token.json. Neither file should be committed to GitHub.")
     if TOKEN_FILE.exists():
-        try:
-            live_settings = get_settings()
-            st.markdown("### REMOTE SETTINGS · GOOGLE SHEETS")
-            st.caption(f"Batch size: {live_settings['batch_size']} · Poll interval: 30 sec · Concurrent downloads: 1")
-            st.caption("Edit Batch Size (1–50) in the SETTINGS tab. ContentForge validates and applies it on its next poll. Downloads remain single-threaded for reliability.")
-            live_control = get_control().get("Global Command", "RUN")
-            st.caption(f"Global command: {live_control}")
-        except Exception as exc:
-            st.warning(f"Could not read remote settings: {exc}")
+        st.markdown("### REMOTE SETTINGS · GOOGLE SHEETS")
+        st.caption(
+            f"Batch size: {beat.get('batch_size') or '—'} · Global command: {beat.get('global_command') or '—'} · "
+            "Concurrent downloads: 1 (as last reported by the worker)"
+        )
+        st.caption("Edit Batch Size in the INBOX settings panel of the Sheet. The worker applies it on its next pass. Downloads remain single-threaded for reliability.")
     st.info("Only download and republish content you are authorised to use. Access to a public post does not automatically grant reuse rights.")
     st.caption("ContentForge · Local-first content workspace")

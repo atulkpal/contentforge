@@ -183,5 +183,18 @@ the Sheet is touched. You can also delete the task in Task Scheduler
 If the logon task already runs one, the launcher's copy sees the lock and exits;
 double-clicking the batch file twice is safe for the same reason.
 
-While a worker is running, the UI's old Sheet poller stays idle so the two never
-act on the same INBOX row.
+## The UI and the worker
+
+The UI never downloads, discovers or calls Google. It queues work and shows it:
+
+| In the UI | What happens |
+|---|---|
+| Downloads → Download selected / Retry all failed | A `DOWNLOAD` / `RETRY` task is queued; the worker runs it in batches. Close the tab any time. |
+| Add content → Discover YouTube content | A `DISCOVER` task with your "maximum items" limit |
+| Overview → System panel | Worker online/offline (from its heartbeat and PID), state, queue, last error; Start / Stop / Restart |
+| Delete in the Library or queue | Done locally at once; the worker mirrors the Sheet when idle (`data/catalogue_sync_request.json`) |
+| Settings → Sheet deletion requests | The worker reads `DELETE REQUESTED` rows every 5 minutes into `data/sheet_delete_requests.json`; your confirm/cancel is queued in `data/sheet_delete_decisions.json` and written to the row it finds by Content ID |
+| Settings → Connect Google account | The only Google call the UI makes: the first sign-in, shown only when there is no token |
+
+Tasks started in the UI have no Sheet row; their progress is stored on the task
+and shown in the Tasks table on the Downloads and Add content pages.
