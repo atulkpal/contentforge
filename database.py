@@ -8,10 +8,16 @@ DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 def connect():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    # Wait for a writer instead of failing immediately; the worker and the UI
+    # are separate processes and both touch this file.
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 def initialize():
     with connect() as conn:
+        # WAL is persistent in the file, so setting it once is enough. It lets a
+        # reader (UI) continue while the worker writes.
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS assets (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,6 +44,17 @@ def initialize():
             conn.execute("ALTER TABLE assets ADD COLUMN error TEXT")
         if "file_path" not in columns:
             conn.execute("ALTER TABLE assets ADD COLUMN file_path TEXT")
+        # The creator the user asked for. NULL means "not recorded" and callers
+        # fall back to creator. Never backfilled, so existing rows keep behaving
+        # exactly as before.
+        if "requested_creator" not in columns:
+            conn.execute("ALTER TABLE assets ADD COLUMN requested_creator TEXT")
+        # Duplicate lookup by shortcode (contract §10.4). An expression index
+        # avoids adding a column or rewriting any row.
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_assets_instagram_shortcode
+            ON assets(lower(extractor_id)) WHERE platform = 'Instagram'
+        """)
         conn.execute("""CREATE TABLE IF NOT EXISTS integration_state (
             key TEXT PRIMARY KEY, value TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
@@ -48,6 +65,43 @@ def initialize():
             details TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
+        # Remote inbox tasks (contract §2). The sheet is a projection of this table.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS inbox_tasks (
+                task_id       TEXT PRIMARY KEY,
+                sheet_row     INTEGER,
+                source_url    TEXT NOT NULL,
+                platform      TEXT,
+                command       TEXT NOT NULL,
+                status        TEXT NOT NULL DEFAULT 'RECEIVED',
+                content_ids   TEXT NOT NULL DEFAULT '',
+                result        TEXT NOT NULL DEFAULT '',
+                error         TEXT,
+                attempt       INTEGER NOT NULL DEFAULT 0,
+                batch_size    INTEGER,
+                lease_id      TEXT,
+                lease_expires REAL,
+                created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_inbox_tasks_status
+            ON inbox_tasks (status, lease_expires)
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                detail TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_task_events_task
+            ON task_events (task_id, id)
+        """)
         # Recover interrupted downloads after an application or PC restart.
         conn.execute("UPDATE assets SET status='Queued', error='Recovered after interrupted session', updated_at=CURRENT_TIMESTAMP WHERE status='In Progress'")
 

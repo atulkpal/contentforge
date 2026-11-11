@@ -35,7 +35,7 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 
 ## Phase 2 — Task engine
 
-- [ ] **9. Additive migration** — `inbox_tasks`, `task_events`, `requested_creator`, shortcode index, WAL · S
+- [x] **9. Additive migration** — `inbox_tasks`, `task_events`, `requested_creator`, shortcode index, WAL · S — live DB migrated 2026-11-11, digest and statuses unchanged, backup `contentforge-pre-phase2-20261111-143359.db`
 - [ ] **9b. Creator ownership + dedupe** — requested creator owns the asset, coauthors stay metadata, `/p/X/` and `/reel/X/` collapse · M
 - [ ] **10. Task store** — lease claim, complete, fail, park, event log · M
 - [ ] **11. Extract acquisition core** — `core/acquisition.py`, no behaviour change · M

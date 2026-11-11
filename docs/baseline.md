@@ -57,8 +57,8 @@ If any later step needs to be undone:
 
 1. Stop ContentForge (`run_contentforge.bat` console) and the Instagram worker.
 2. Close the dedicated ContentForge Chrome window.
-3. Copy `backups/contentforge-pre-refactor-20261111-1944.db` over `data/contentforge.db`.
-4. Delete `data/contentforge.db-wal` and `data/contentforge.db-shm` if present.
+3. Copy `backups/contentforge-pre-refactor-20261111-1944.db` over `data/contentforge.db` (full rollback to before the refactor), or `backups/contentforge-pre-phase2-20261111-143359.db` to undo only the Task 9 migration. Both hold identical catalogue data; the Phase 2 copy predates the new tables and the `requested_creator` column.
+4. Delete `data/contentforge.db-wal` and `data/contentforge.db-shm` if present, and stop every process using the file first.
 5. Restart.
 
 `downloads/` is not involved in rollback and must not be modified.
@@ -82,4 +82,40 @@ If any later step needs to be undone:
 | Media / sidecars | 3,381 / 3,343 | 3,381 / 3,343 | unchanged |
 
 Nothing under `data/` or `downloads/` was written during Phase 0. The Streamlit app was deliberately not launched, because startup reconciliation can move media files into corrected creator folders.
+
+## Phase 2 migration record (2026-11-11, Task 9)
+
+Before the live database was touched, a second copy was taken through SQLite's backup API:
+
+| Item | Value |
+|---|---|
+| File | `backups/contentforge-pre-phase2-20261111-143359.db` |
+| Size | 24.42 MB |
+| SHA-256 | `628EB82F06F2B8EA6F35346A78F72EB7A7AF7B2DB2C672CC8D1CDFCD020F338A` |
+| `integrity_check` | `ok` |
+
+Migration result:
+
+| Check | Before | After |
+|---|---|---|
+| `assets` rows | 743 | 743 |
+| Status counts | 572 Downloaded / 171 Queued | identical |
+| Stable digest | `51c06fbf…` | `51c06fbf…` |
+| `requested_creator` non-null | — | 0 (no backfill) |
+| New tables | — | `inbox_tasks`, `task_events` |
+| New indexes | — | `idx_inbox_tasks_status`, `idx_task_events_task`, `idx_assets_instagram_shortcode` |
+| `journal_mode` | `delete` | `wal` |
+| `integrity_check` | `ok` | `ok` |
+| `downloads/` | 6,725 files / 6,196.3 MB | unchanged |
+
+The stable digest hashes every pre-migration column except `status`, `error` and `updated_at`, which `initialize()` is allowed to touch when recovering an interrupted download. There were zero `In Progress` rows, so nothing was recovered or rewritten.
+
+`SELECT *` digests recorded earlier (`ad7d9c3e…`) are no longer directly comparable, because the row shape now includes `requested_creator`. Use the stable digest (`sha256` over `id, platform, creator, title, source_url, extractor_id, upload_date, duration, view_count, description, thumbnail, file_path, metadata_json, created_at`) from here on.
+
+### Migration additions
+
+- `assets.requested_creator TEXT` — nullable, all existing rows `NULL`.
+- `inbox_tasks`, `task_events` and their indexes — per `docs/sheets-task-contract.md` §2.
+- `idx_assets_instagram_shortcode` — partial expression index for duplicate lookup, no column and no row rewrite.
+- `PRAGMA journal_mode=WAL` set once in `initialize()`; `PRAGMA busy_timeout=30000` on every connection.
 
