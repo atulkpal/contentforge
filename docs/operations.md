@@ -27,7 +27,7 @@ Each pass claims at most one task and runs it to a stopping point:
 | Command | Behaviour |
 |---|---|
 | `DISCOVER` (one post or video URL) | Discovers links, imports new catalogue rows, writes `IMPORTED` and the new `Content IDs` |
-| `DISCOVER` (Instagram profile URL) | Deferred until the browser scan path lands; the row stays `QUEUED` |
+| `DISCOVER` (Instagram profile URL) | Queues `data/scan_requests/<task_id>.json` for the dedicated Chrome, waits for `data/scan_results/<task_id>.json`, imports up to *Batch Size* new links owned by the requested creator, writes `IMPORTED`. Run DISCOVER again for the next batch |
 | `DOWNLOAD` | Downloads one batch of queued items, then releases the task for the next pass and shows `DOWNLOADING` with the remaining count |
 | `RETRY` | Requeues only this task's failed items, then downloads them |
 | `CANCEL` | Checked between files; finished files stay, remaining items stay `Queued` |
@@ -123,3 +123,24 @@ The catalogue and `downloads/` are not involved. See
 - Existing `assets` rows are never removed or rewritten by the migration.
 - A deleted Sheet row never rolls back the catalogue; it records `ROW_LOST`.
 - Backups live in `backups/` and are never committed.
+
+## The Instagram browser
+
+Profile scans run in a dedicated Chrome window with its own profile
+(`data/instagram_browser_profile`), never your everyday Chrome.
+
+- Each scan is a request file named after its task, served oldest first, one at a
+  time. Two DISCOVERs queued together both complete, in order.
+- After a successful scan Chrome stays open while more scans are queued, then
+  closes itself after 60 seconds idle. The next DISCOVER reopens it.
+- A window opened for signing in, or after a failed scan, stays open.
+- Closing the window yourself is safe; the next scan relaunches it, and a scan
+  in progress is retried once in a new window before its row is failed.
+- A result older than 30 minutes is discarded and the row fails with
+  `scan result expired`.
+
+## Catalogue sync
+
+After the queue drains the worker updates `ALL CONTENT` and the tabs of the
+creators that changed, sending only rows whose values changed. It no longer
+rewrites every creator tab after every task.
