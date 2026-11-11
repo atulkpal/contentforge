@@ -31,6 +31,19 @@ def _tx():
         conn.close()
 
 
+def note(task_id, text) -> bool:
+    """Record progress text on a task without changing its status.
+
+    The UI shows this for tasks that have no Sheet row to write to.
+    """
+    with _tx() as conn:
+        cur = conn.execute(
+            "UPDATE inbox_tasks SET result=?, updated_at=CURRENT_TIMESTAMP WHERE task_id=?",
+            (str(text or "")[:3000], task_id),
+        )
+        return cur.rowcount == 1
+
+
 def new_task_id() -> str:
     """UUID4 hex, 32 characters, matching contract §1.1."""
     return uuid.uuid4().hex
@@ -355,3 +368,12 @@ def last_event(task_id):
             "SELECT event FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)
         ).fetchone()
         return row["event"] if row else None
+
+
+def recent(limit=15):
+    """Newest tasks first, for the UI's task list."""
+    with _tx() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM inbox_tasks ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (int(limit),),
+        )]

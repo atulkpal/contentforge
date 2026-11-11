@@ -112,12 +112,30 @@ def repair_instagram_creator(asset, downloaded_path):
     return str(target_media), {"username": creator, "fullname": fullname, **meta}
 
 
+def _repair_youtube_identity(asset) -> None:
+    """A YouTube link stored as platform "Unknown" is corrected before download.
+
+    Moved from the UI's old inline download loop so the worker keeps it.
+    """
+    source = str(asset.get("source_url") or "")
+    if str(asset.get("platform") or "").lower() != "unknown":
+        return
+    if "youtube.com" not in source and "youtu.be" not in source:
+        return
+    asset["platform"] = "YouTube"
+    if not asset.get("creator") or asset.get("creator") == "Unknown Creator":
+        meta = _metadata(asset)
+        asset["creator"] = meta.get("channel") or meta.get("uploader") or "Unknown Creator"
+    update_asset_identity(asset["id"], platform="YouTube", creator=asset.get("creator"))
+
+
 def download_one(asset):
     """Download one asset and record the outcome. Returns ``(path, error)``.
 
     The error is returned rather than raised so a batch can continue exactly as
     the UI did before. Nothing is cancelled mid-file.
     """
+    _repair_youtube_identity(asset)
     update_asset_status(asset["id"], "In Progress", error=None)
     try:
         path = download_asset(asset, instagram_browser_cookies=False, instagram_cookies_file=None)

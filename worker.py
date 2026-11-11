@@ -26,7 +26,7 @@ import instagram
 import sheet_tasks
 import sheets_sync
 import task_store
-from core import acquisition
+from core import acquisition, worker_requests
 from database import get_assets, update_asset_status
 
 ROOT = Path(__file__).resolve().parent
@@ -39,6 +39,7 @@ LOG_FILE = LOGS / "worker.log"
 HEARTBEAT_INTERVAL = 10.0
 DEFAULT_POLL = 15.0
 SCAN_TIMEOUT = 300.0
+DELETE_CHECK_INTERVAL = 300.0  # seconds between ALL CONTENT deletion-request reads
 SCAN_POLL = 2.0
 STILL_ACTIVE = 259
 READY_STATUSES = ("RECEIVED", "QUEUED", "STALLED")
@@ -215,6 +216,8 @@ class Worker:
         self.catalogue_sync = catalogue_sync
         self._dirty_content_ids = set()
         self._reclaim_orphans = True
+        self._last_delete_check = -math.inf
+        self._last_control = None
         self._published = None
         self.scan_timeout = float(scan_timeout)
         self.scan_poll = float(scan_poll)
@@ -286,6 +289,9 @@ class Worker:
             "dry_run": self.dry_run,
             "remote_enabled": self.remote_enabled,
             "poll_interval": self.poll_interval,
+            "global_command": self._last_control,
+            # The UI shows this instead of asking Google for the setting.
+            "batch_size": getattr(self, "_batch_cache", (0, None))[1] or self.batch_size,
         }
         payload.update(extra)
         write_json_atomic(self.heartbeat_path, payload)
@@ -305,11 +311,21 @@ class Worker:
         except Exception:
             self.log.exception("could not read the global control")
             return "RUN"
-        return value if value in {"RUN", "PAUSE", "STOP"} else "RUN"
+        value = value if value in {"RUN", "PAUSE", "STOP"} else "RUN"
+        self._last_control = value
+        return value
 
     def batch_size_for_tasks(self) -> int:
         if self.batch_size:
             return self.batch_size
+        cached = getattr(self, "_batch_cache", None)
+        if cached and time.monotonic() - cached[0] < 60:
+            return cached[1]
+        value = self._read_batch_size()
+        self._batch_cache = (time.monotonic(), value)
+        return value
+
+    def _read_batch_size(self) -> int:
         if self.remote_enabled:
             try:
                 value = int(sheets_sync.get_settings().get("batch_size") or 10)
@@ -362,6 +378,7 @@ class Worker:
 
         if self.dry_run or not ready:
             self.flush_catalogue()
+            self.service_ui_requests()
             self.publish_status("IDLE", "Queue empty. Waiting for INBOX commands.")
             self.heartbeat(status="IDLE", reaped=reaped)
             self.log.info("queue ready=%d reaped=%d", self.queue_depth, len(reaped))
@@ -407,6 +424,7 @@ class Worker:
         if not ready:
             # The burst is over: one catalogue write for everything it changed.
             self.flush_catalogue()
+            self.service_ui_requests()
             message = (f"Last error: {self.last_error}" if self.last_error
                        else "Queue empty. Waiting for INBOX commands.")
             self.publish_status("IDLE", message)
@@ -434,7 +452,15 @@ class Worker:
 
         The queue is authoritative; a transient Sheet failure is logged and
         retried by the next status write instead of failing a valid task.
+        A task queued from the UI has no row: its progress is kept on the task
+        itself, where the UI reads it, and the Sheet is not touched.
         """
+        try:
+            task_store.note(task["task_id"], f"{status} · {result}" if result else status)
+        except Exception:  # noqa: BLE001
+            self.log.exception("could not record progress for %s", task["task_id"])
+        if task.get("sheet_row") is None and "sheet_row" in task:
+            return True
         try:
             return sheet_tasks.write_status(
                 task["task_id"], status, result=result,
@@ -502,6 +528,46 @@ class Worker:
         ids = content_ids.split(",") if isinstance(content_ids, str) else list(content_ids or [])
         self._dirty_content_ids.update(v.strip() for v in ids if str(v).strip())
 
+    def service_ui_requests(self) -> None:
+        """Do the Sheet work the UI asked for; the UI itself never calls Google."""
+        if not self.remote_enabled or self.dry_run:
+            return
+        request = worker_requests.full_sync_requested()
+        if request is not None:
+            asked = float(request.get("requested_at") or time.time())
+            sync = self.catalogue_sync or sheets_sync.sync_catalogue
+            started = time.monotonic()
+            try:
+                sync(get_assets())
+                self._dirty_content_ids.clear()
+                worker_requests.clear_full_sync(asked)
+                self.log.info("full catalogue sync for the UI in %.1fs", time.monotonic() - started)
+            except Exception:  # noqa: BLE001 - retried on the next idle pass
+                self.log.exception("full catalogue sync requested by the UI failed")
+
+        decisions = worker_requests.pending_decisions()
+        if not decisions and time.monotonic() - self._last_delete_check < DELETE_CHECK_INTERVAL:
+            return
+        try:
+            self.control()  # keeps global_command in the heartbeat fresh
+            self.batch_size_for_tasks()  # and batch_size, for the UI's Downloads card
+            current = sheets_sync.get_delete_requests()
+            rows = {str(r.get("content_id")): r for r in current}
+            written = []
+            for decision in decisions:
+                # Located by Content ID on a fresh read, never by a remembered row.
+                row = rows.get(str(decision.get("content_id")))
+                if row is not None:
+                    sheets_sync.mark_delete_request(row["row"], decision.get("outcome") or "DELETE CANCELLED")
+                written.append(decision.get("content_id"))
+            worker_requests.finish_decisions(written)
+            if written:
+                current = sheets_sync.get_delete_requests()
+            worker_requests.save_delete_requests(current)
+            self._last_delete_check = time.monotonic()
+        except Exception:  # noqa: BLE001
+            self.log.exception("could not check Sheet deletion requests")
+
     def flush_catalogue(self) -> None:
         """Write the changed creators' tabs and the master tab, if anything changed."""
         if not self.remote_enabled or not self._dirty_content_ids:
@@ -527,7 +593,8 @@ class Worker:
             return
         self._write(task, "DISCOVERING", "Discovering source…", command="")
         try:
-            found = acquisition.discover_source(url, 500)
+            # A UI task carries its own "maximum items" in batch_size.
+            found = acquisition.discover_source(url, int(task.get("batch_size") or 500))
             imported = acquisition.import_items(found)
         except Exception as exc:
             self._fail_task(task, str(exc))
