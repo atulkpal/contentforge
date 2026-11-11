@@ -86,4 +86,4 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 | U2 | A collab Reel is shown under two creators, and the second one gets its own spreadsheet tab | §10 · Task 9b |
 | U3 | "Only the creator I requested should be catalogued; other users found there should not be added" | §10.2 · Task 9b |
 
-Decided 2026-11-12: name **ContentForge**, tagline "Collect boldly. Organise beautifully.", subtitle "A local-first archive for Instagram and YouTube, run from a Google Sheet on your phone.", credit "Built by Atul Pal (@atulkpal)". Still open: the user's known-issues list before going public.
+Decided 2026-11-12: name **ContentForge**, tagline "Collect boldly. Organise beautifully.", subtitle "A local-first archive for Instagram and YouTube, run from a Google Sheet on your phone.", credit "Built by Ashwath AI (@atulkpal)". Still open: the user's known-issues list before going public.

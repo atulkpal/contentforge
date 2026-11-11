@@ -128,4 +128,4 @@ Secrets stay local. Read [`SECURITY.md`](SECURITY.md) before using the Sheets in
 
 ---
 
-Built by Atul Pal ([@atulkpal](https://github.com/atulkpal)).
+Built by **Ashwath AI** ([@atulkpal](https://github.com/atulkpal)).
