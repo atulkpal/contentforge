@@ -81,6 +81,24 @@ def pid_alive(pid) -> bool:
         return False
 
 
+def worker_alive(heartbeat_path=HEARTBEAT_FILE, max_age=HEARTBEAT_INTERVAL * 3) -> bool:
+    """True when a worker process is running and its heartbeat is fresh.
+
+    The UI uses this to stay out of the INBOX while the worker owns it.
+    """
+    try:
+        beat = json.loads(Path(heartbeat_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if str(beat.get("status") or "").upper() == "STOPPED":
+        return False
+    try:
+        fresh = time.time() - float(beat.get("updated_at_epoch") or 0) <= max_age
+    except (TypeError, ValueError):
+        return False
+    return fresh and pid_alive(beat.get("pid"))
+
+
 def write_json_atomic(path, payload) -> None:
     """Write a small state file without ever exposing a half-written one."""
     path = Path(path)
@@ -813,7 +831,8 @@ def build_parser():
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
-    logger = configure_logging(level=args.log_level)
+    # Under pythonw (the logon task) there is no console; log to the file only.
+    logger = configure_logging(level=args.log_level, console=sys.stderr is not None)
     worker = Worker(poll_interval=args.poll, dry_run=args.dry_run, logger=logger)
     if not worker.start():
         return 1

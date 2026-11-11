@@ -145,3 +145,28 @@ def test_a_failing_status_cell_write_does_not_stop_the_task(env, monkeypatch):
     w.tick()
 
     assert task_store.get_task("t1")["status"] == "DONE"
+
+
+def test_the_ui_poller_steps_aside_only_for_a_live_fresh_worker(tmp_path):
+    import json
+    import os
+    import time
+
+    import worker
+
+    beat = tmp_path / "heartbeat.json"
+
+    def write(**fields):
+        payload = {"pid": os.getpid(), "status": "IDLE", "updated_at_epoch": time.time()}
+        payload.update(fields)
+        beat.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert not worker.worker_alive(beat), "no heartbeat file"
+    write()
+    assert worker.worker_alive(beat)
+    write(updated_at_epoch=time.time() - 3600)
+    assert not worker.worker_alive(beat), "a stale heartbeat is a dead worker"
+    write(status="STOPPED")
+    assert not worker.worker_alive(beat)
+    write(pid=999_999_99)
+    assert not worker.worker_alive(beat), "the PID is gone"

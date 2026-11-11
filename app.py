@@ -289,6 +289,11 @@ def poll_google_inbox():
     """
     if not TOKEN_FILE.exists():
         return
+    # The detached worker owns the INBOX (Phase 3). This legacy poller writes
+    # by row number, so it must never run alongside it; Task 18 removes it.
+    import worker as _worker
+    if _worker.worker_alive():
+        return
     try:
         settings = get_settings()
         control = get_control()
