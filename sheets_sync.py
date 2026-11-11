@@ -399,9 +399,37 @@ def _ensure_remote_panels(service):
 
 
 def get_inbox_rows():
+    """Rows of INBOX including the stable Task ID in column I (contract §1)."""
     ensure_inbox()
-    values = _cached_values(f"'{INBOX_TAB}'!A:H")
-    return [{"row": i, **{INBOX_HEADERS[j]: (r[j] if j < len(r) else "") for j in range(len(INBOX_HEADERS))}} for i, r in enumerate(values[1:], start=2)]
+    values = _cached_values(f"'{INBOX_TAB}'!A:I")
+    rows = []
+    for i, r in enumerate(values[1:], start=2):
+        entry = {"row": i}
+        for j, header in enumerate(INBOX_HEADERS):
+            entry[header] = r[j] if j < len(r) else ""
+        entry["Task ID"] = r[8] if len(r) > 8 else ""
+        rows.append(entry)
+    return rows
+
+
+def set_task_id(row_number, task_id):
+    """Write the stable ID once. Never used to clear an ID."""
+    service = ensure_inbox()
+    target = f"'{INBOX_TAB}'!I{int(row_number)}"
+    _execute_with_backoff(service.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID, range=target, valueInputOption="RAW",
+        body={"values": [[str(task_id)]]}))
+    _invalidate_reads(f"'{INBOX_TAB}'!A:I")
+
+
+def set_inbox_result(row_number, result):
+    """Write only column E, used to park a duplicate row without touching Status."""
+    service = ensure_inbox()
+    target = f"'{INBOX_TAB}'!E{int(row_number)}"
+    _execute_with_backoff(service.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID, range=target, valueInputOption="RAW",
+        body={"values": [[str(result)]]}))
+    _invalidate_reads(f"'{INBOX_TAB}'!A:I")
 
 
 def update_inbox_row(row_number, status, result="", content_ids="", command=None):

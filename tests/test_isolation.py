@@ -1,11 +1,9 @@
 """Red tests for the row-isolation defects described in docs/sheets-audit.md.
 
-Each test states the behaviour the task contract requires. All three currently
-fail against the shipped implementation, so they carry ``xfail(strict=True)``:
-CI stays green while the defects are known, and the marker becomes a hard
-failure as soon as the implementation changes, forcing it to be removed.
+The first two now describe implemented behaviour; the scan-slot test stays red
+until Task 15 replaces the single control file.
 
-Run them for real with::
+Run every test for real with::
 
     python -m pytest tests/test_isolation.py --runxfail -q
 """
@@ -15,6 +13,8 @@ import json
 
 import pytest
 
+import database
+import sheet_tasks
 import sheets_sync
 
 HEADER = ["Source URL", "Platform", "Command", "Status", "Result", "Content IDs", "Submitted At", "Updated At"]
@@ -23,9 +23,11 @@ ROW_B = ["https://example.com/b", "YouTube", "DOWNLOAD", "QUEUED", "", "", "", "
 
 
 @pytest.fixture
-def sheet(monkeypatch):
+def sheet(tmp_path, monkeypatch):
     from fake_sheets import FakeSheets
 
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "contentforge.db")
+    database.initialize()
     fake = FakeSheets().add_tab("INBOX", [HEADER, ROW_A, ROW_B])
     monkeypatch.setattr(sheets_sync, "ensure_inbox", lambda: fake)
     monkeypatch.setattr(sheets_sync, "_cached_values", lambda range_name, ttl=5: fake.read_range(range_name))
@@ -33,32 +35,33 @@ def sheet(monkeypatch):
     return fake
 
 
-@pytest.mark.xfail(strict=True, reason="F2: INBOX rows have no stable identity (contract §1, Task 21)")
 def test_inbox_row_exposes_stable_task_id(sheet):
     """Every inbox row must expose a Task ID that survives reordering."""
+    sheet_tasks.assign_missing_ids()
     rows = sheets_sync.get_inbox_rows()
 
     assert rows, "the fixture must contain inbox rows"
-    assert "Task ID" in rows[0], "INBOX rows must carry a stable Task ID, not just a row number"
+    assert all(row["Task ID"] for row in rows), "INBOX rows must carry a stable Task ID"
+    assert len({row["Task ID"] for row in rows}) == len(rows)
 
 
-@pytest.mark.xfail(strict=True, reason="F2: status writes target a row number (contract §7, Task 22)")
 def test_status_write_follows_the_task_when_rows_shift(sheet):
     """A status update must reach its task even if a row was inserted above it."""
+    sheet_tasks.assign_missing_ids()
     rows = sheets_sync.get_inbox_rows()
     target = next(row for row in rows if str(row["Source URL"]).endswith("/b"))
-
-    # The app snapshots row numbers at poll start and may write minutes later.
-    captured_row = target["row"]
+    task_id = target["Task ID"]
 
     # Meanwhile the user inserts a row above, pushing /b down by one.
     sheet.insert_row("INBOX", 1, ["https://example.com/new", "YouTube", "", "", "", "", "", ""])
 
-    sheets_sync.update_inbox_row(captured_row, "DOWNLOADED", result="ok", content_ids="abc")
+    assert sheet_tasks.write_status(task_id, "DOWNLOADED", result="ok", content_ids="abc") is True
 
     moved_row = sheet.find_row("INBOX", 0, "https://example.com/b")
     assert sheet.cell("INBOX", moved_row, 3) == "DOWNLOADED", "status must follow the task, not the stale row number"
     assert sheet.cell("INBOX", 1, 3) == "", "the inserted row must not receive another task's status"
+    assert sheet.cell("INBOX", 2, 3) == "QUEUED", "the /a row kept its own status"
+
 
 
 @pytest.mark.xfail(strict=True, reason="F1: one global scan slot loses the earlier request (contract §6, Task 15)")

@@ -178,3 +178,66 @@ def test_new_task_id_is_a_uuid4_hex(store):
     assert len(value) == 32
     assert value == value.lower()
     assert all(char in "0123456789abcdef" for char in value)
+
+
+def test_sheet_row_hint_is_refreshed_only_when_it_moves(store):
+    queued(store)
+    assert store.set_sheet_row("t1", 7) is True
+    assert store.get_task("t1")["sheet_row"] == 7
+    assert store.set_sheet_row("t1", 7) is False
+    assert store.set_sheet_row("t1", 9) is True
+    assert store.get_task("t1")["sheet_row"] == 9
+
+
+def test_command_can_change_before_the_task_starts(store):
+    queued(store, "t1", command="DISCOVER")
+    assert store.set_command("t1", "DOWNLOAD") is True
+    assert store.get_task("t1")["command"] == "DOWNLOAD"
+    assert store.set_command("t1", "DOWNLOAD") is False
+    assert store.events("t1")[-1]["event"] == "COMMAND_CHANGED"
+
+
+def test_a_running_task_keeps_its_command(store):
+    queued(store, "t1", command="DISCOVER")
+    store.claim("worker-1")
+    assert store.set_command("t1", "DOWNLOAD") is False
+    assert store.get_task("t1")["command"] == "DISCOVER"
+
+
+def test_a_finished_task_can_be_reopened_under_the_same_id(store):
+    queued(store)
+    store.claim("worker-1")
+    store.complete("t1", "worker-1", result="4 links", content_ids="AAA,BBB")
+
+    assert store.reopen("t1", "DOWNLOAD") is True
+    task = store.get_task("t1")
+    assert task["status"] == "QUEUED"
+    assert task["command"] == "DOWNLOAD"
+    assert task["content_ids"] == "AAA,BBB"
+    assert task["attempt"] == 0
+    assert store.events("t1")[-1]["event"] == "REOPENED"
+
+
+def test_reopen_clears_the_old_lease(store):
+    queued(store)
+    store.claim("worker-1")
+    store.complete("t1", "worker-1")
+    store.reopen("t1", "DOWNLOAD")
+    assert store.complete("t1", "worker-1") is False, "a stale lease must not write into a reopened task"
+
+
+def test_reopen_refuses_a_superseded_or_live_task(store):
+    queued(store, "live")
+    assert store.reopen("live", "DOWNLOAD") is False
+    queued(store, "moved")
+    store.supersede("moved")
+    assert store.reopen("moved", "DOWNLOAD") is False
+
+
+def test_has_event(store):
+    queued(store)
+    assert store.has_event("t1", "QUEUED") is True
+    assert store.has_event("t1", "ROW_LOST") is False
+    store.record_event("t1", "ROW_LOST", "row deleted")
+    assert store.has_event("t1", "ROW_LOST") is True
+    assert store.get_task("t1")["status"] == "QUEUED", "record_event must not change status"

@@ -132,6 +132,20 @@ CREATE INDEX IF NOT EXISTS idx_task_events_task
 
 Only one transition is allowed per lease. A worker that lost its lease must not write a result.
 
+### 3.4 A new command on the same row
+
+The phone workflow uses one row for two phases: `DISCOVER` fills `Content IDs`, then the user selects `DOWNLOAD` on the same row. The Task ID belongs to the row for as long as its URL stays the same (§1.1), so this is a second execution of the same task, not a new identity.
+
+| Situation | Result |
+|---|---|
+| Terminal (`DONE`/`FAILED`/`CANCELLED`) + a different Command | Reopened: same ID, command replaced, `attempt` reset, lease cleared, `REOPENED` event, status `QUEUED`. `Content IDs` and the catalogue are kept. |
+| `RECEIVED`/`QUEUED` + a different Command | Command replaced in place, `COMMAND_CHANGED` event. |
+| `RUNNING` + a different Command | Ignored until the current work finishes; the next reconcile sees the new command on a terminal task. |
+| `SUPERSEDED` + any Command | Ignored. The row already has a fresh ID from §1.4. |
+
+A stale lease cannot write into a reopened task: `REOPENED` clears the lease, so the old worker's `complete`/`fail` returns false.
+
+
 ## 4. Lease
 
 - Claim is a single atomic statement:
@@ -212,7 +226,7 @@ Rules:
 2. Look up the task.
 3. Exactly one row → write its `C:H` (or `D:H` when the command is unchanged).
 4. Zero rows → `task_events: ROW_LOST`, no write.
-5. More than one row → `task_events: ROW_AMBIGUOUS`, no write, and the task is parked as `FAILED` with an explanatory result.
+5. More than one row → `task_events: ROW_AMBIGUOUS`, no write, and the task is parked as `FAILED` with an explanatory result. Rows that reconciliation already marked as duplicates (§1.3) are inert: the lowest row is written and the marked copies are ignored.
 6. Never write based on a remembered row number.
 
 `Content IDs` is written only by the task that produced them, from `inbox_tasks.content_ids`.
@@ -231,14 +245,14 @@ Rules:
 | I1 | Reconciling an unchanged sheet performs zero writes | `test_reconcile.py::test_second_pass_is_a_noop` |
 | I2 | A row inserted above a running task does not change which task is updated | `test_isolation.py::test_status_write_follows_the_task_when_rows_shift` |
 | I3 | A duplicate `Task ID` receives no writes | `test_reconcile.py::test_duplicate_id_is_parked` |
-| I4 | Two profile scans produce two independent results | `test_scan_routing.py::test_results_are_routed_by_task_id` |
+| I4 | Two profile scans produce two independent results | `test_scan_routing.py::test_results_are_routed_by_task_id` (Task 15) |
 | I5 | A `DOWNLOAD` task with empty Content IDs never re-discovers | `test_reconcile.py::test_download_does_not_rediscover` |
-| I6 | A task cannot be claimed twice | `test_task_store.py::test_double_claim_returns_one_winner` |
-| I7 | Restart resumes without duplicating completed assets | `test_worker_resume.py::test_resume_skips_downloaded` |
+| I6 | A task cannot be claimed twice | `test_task_store.py::test_concurrent_claims_never_share_a_task` |
+| I7 | Restart resumes without duplicating completed assets | `test_worker_resume.py::test_resume_skips_downloaded` (Task 16) |
 | I8 | Every row exposes a stable `Task ID` after reconcile | `test_isolation.py::test_inbox_row_exposes_stable_task_id` |
-| I9 | A collab post found on a requested profile stays owned by that profile and creates no second creator tab | `test_creator_ownership.py::test_scan_owner_is_not_overwritten` |
-| I10 | The same shortcode arriving as `/p/X/` and `/reel/X/` yields one catalogue row | `test_creator_ownership.py::test_shortcode_routes_collapse` |
-| I11 | Coauthor names are recorded in metadata, never in `creator` | `test_creator_ownership.py::test_coauthors_stay_in_metadata` |
+| I9 | A collab post found on a requested profile stays owned by that profile and creates no second creator tab | `test_creator_ownership.py::test_repair_only_runs_without_a_requested_creator` |
+| I10 | The same shortcode arriving as `/p/X/` and `/reel/X/` yields one catalogue row | `test_creator_ownership.py::test_two_url_routes_are_one_row` |
+| I11 | Coauthor names are recorded in metadata, never in `creator` | `test_creator_ownership.py::test_coauthors_never_become_the_creator` |
 
 ## 10. Creator ownership
 

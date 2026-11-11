@@ -223,6 +223,62 @@ def reap_expired(now=None, max_attempts=MAX_ATTEMPTS) -> list[str]:
     return reaped
 
 
+def set_sheet_row(task_id, row) -> bool:
+    """Refresh the row hint. Never used to locate a write (contract §1.2)."""
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET sheet_row=?, updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND (sheet_row IS NULL OR sheet_row <> ?)
+        """, (int(row), task_id, int(row)))
+        return cur.rowcount == 1
+
+
+def set_command(task_id, command) -> bool:
+    """Change the command of a task that has not started yet."""
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET command=?, updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND status IN ('RECEIVED', 'QUEUED') AND command <> ?
+        """, (str(command), task_id, str(command)))
+        if cur.rowcount:
+            _event(conn, task_id, "COMMAND_CHANGED", str(command))
+        return cur.rowcount == 1
+
+
+def reopen(task_id, command=None) -> bool:
+    """Re-open a finished task because its row carries a new command.
+
+    The Task ID belongs to the row for as long as its URL stays the same
+    (contract §1.1), so a second DISCOVER or DOWNLOAD on that row is a new
+    execution of the same task rather than a new identity. The lease is cleared
+    so a worker holding an old lease cannot write into the reopened task.
+    ``SUPERSEDED`` is not reopened: its row already has a fresh ID.
+    """
+    with _tx() as conn:
+        row = _row(conn, task_id)
+        if not row or row["status"] not in {"DONE", "FAILED", "CANCELLED"}:
+            return False
+        cur = conn.execute("""
+            UPDATE inbox_tasks
+               SET status='QUEUED', command=COALESCE(?, command), attempt=0,
+                   lease_id=NULL, lease_expires=NULL, error=NULL,
+                   updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND status IN ('DONE', 'FAILED', 'CANCELLED')
+        """, (command, task_id))
+        if cur.rowcount:
+            _event(conn, task_id, "REOPENED", str(command or row["command"]))
+        return cur.rowcount == 1
+
+
+def has_event(task_id, event) -> bool:
+    with _tx() as conn:
+        return conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND event=? LIMIT 1", (task_id, event)
+        ).fetchone() is not None
+
+
 def get_task(task_id):
     with _tx() as conn:
         return _row(conn, task_id)
@@ -253,3 +309,17 @@ def events(task_id):
         return [dict(r) for r in conn.execute(
             "SELECT * FROM task_events WHERE task_id=? ORDER BY id", (task_id,)
         )]
+
+
+def record_event(task_id, event, detail=None):
+    """Append one event without changing status (ROW_LOST, ROW_AMBIGUOUS, ...)."""
+    with _tx() as conn:
+        _event(conn, task_id, event, detail)
+
+
+def last_event(task_id):
+    with _tx() as conn:
+        row = conn.execute(
+            "SELECT event FROM task_events WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)
+        ).fetchone()
+        return row["event"] if row else None

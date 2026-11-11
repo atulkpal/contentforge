@@ -39,7 +39,7 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 - [x] **9b. Creator ownership + dedupe** — requested creator owns the asset, coauthors stay metadata, `/p/X/` and `/reel/X/` collapse · M — `creator_identity.py`, 11 tests, sheet gains a `Collaborators` column
 - [x] **10. Task store** — lease claim, complete, fail, park, event log · M — `task_store.py`, 15 tests including a threaded double-claim
 - [x] **11. Extract acquisition core** — `core/acquisition.py`, no behaviour change · M — discovery, import, selection, download and creator repair moved out of `app.py`
-- [ ] **12. Sheet ⇄ task reconciliation** — assign IDs, match by ID, detect moved/duplicate rows · M
+- [x] **12. Sheet ⇄ task reconciliation** — assign IDs, match by ID, detect moved/duplicate rows · M — `sheet_tasks.py`, 16 reconcile tests; the two isolation tests now pass without `xfail`
 
 **Checkpoint C** — all unit tests green · live DB migrated once with backup · UI unchanged
 

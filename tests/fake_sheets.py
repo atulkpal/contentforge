@@ -45,6 +45,9 @@ class FakeSheets:
     def insert_row(self, title: str, index: int, values):
         self._tabs[title].insert(index, list(values))
 
+    def delete_row(self, title: str, index: int):
+        del self._tabs[title][index]
+
     def find_row(self, title: str, column: int, value: str) -> int:
         for index, row in enumerate(self._tabs[title]):
             if column < len(row) and row[column] == value:
