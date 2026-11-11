@@ -69,4 +69,17 @@ If any later step needs to be undone:
 - [x] `integrity_check` returns `ok` on both copies
 - [x] Row counts and statuses recorded
 - [x] `downloads/` file count, size, media count and sidecar count recorded
-- [ ] Post-work comparison (to be filled at Checkpoint A)
+
+## Checkpoint A comparison (2026-11-11, after Tasks 2–5)
+
+| Check | Baseline | After | Result |
+|---|---|---|---|
+| `assets` rows | 743 | 743 | unchanged |
+| `assets` digest | `ad7d9c3e…3e71c583` | `ad7d9c3e…3e71c583` | unchanged |
+| `integrity_check` | `ok` | `ok` | unchanged |
+| `downloads/` files | 6,725 | 6,725 | unchanged |
+| `downloads/` size | 6,196.3 MB | 6,196.3 MB | unchanged |
+| Media / sidecars | 3,381 / 3,343 | 3,381 / 3,343 | unchanged |
+
+Nothing under `data/` or `downloads/` was written during Phase 0. The Streamlit app was deliberately not launched, because startup reconciliation can move media files into corrected creator folders.
+

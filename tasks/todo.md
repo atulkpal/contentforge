@@ -18,12 +18,12 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 ## Phase 0 — Safety net and repository
 
 - [x] **1. Verified backup and baseline** — DB copy + `integrity_check`, record 743/572/171/0 and `downloads/` size · XS — done 2026-11-11, see `docs/baseline.md`
-- [ ] **2. Git init** — `.gitignore`, `.gitattributes`, `.editorconfig`, source-only baseline commit, repo < 5 MB · S
-- [ ] **3. Delete variants** — `app_dark.py`, `app_butalism.py`, `app_Stich_interface.py`, 12 superseded READMEs (history keeps them) · S
-- [ ] **4. Repo scaffolding** — new `README.md`, `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/architecture.md` · M
-- [ ] **5. Pin deps + CI** — exact versions, `requirements-dev.txt`, `pyproject.toml`, Windows/Py3.14 Actions workflow · S
+- [x] **2. Git init** — `.gitignore`, `.gitattributes`, `.editorconfig`, source-only baseline commit, repo < 5 MB · S — 32 files tracked, `.git` 0.2 MB
+- [x] **3. Delete variants** — `app_dark.py`, `app_butalism.py`, `app_Stich_interface.py`, 12 superseded READMEs (history keeps them) · S — 2,735 lines removed, all recoverable
+- [x] **4. Repo scaffolding** — new `README.md`, `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/architecture.md`, `docs/setup.md` · M
+- [x] **5. Pin deps + CI** — exact versions, `requirements-dev.txt`, `pyproject.toml`, Windows/Py3.14 Actions workflow, smoke tests · S — ruff clean, 10 tests pass
 
-**Checkpoint A** — clean clone installs and runs · CI green · user approves the deletion commit
+**Checkpoint A** — clean clone compiles, lints and tests green · no secrets tracked · DB digest and `downloads/` unchanged · **awaiting user approval** (full dependency install from scratch not yet run)
 
 ## Phase 1 — Audit and contract
 
