@@ -71,10 +71,10 @@ Status key: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 
 ## Phase 6 — Public release
 
-- [ ] **24. First-run config** — `data/config.json`, Settings field, no hardcoded spreadsheet ID · M
+- [~] **24. First-run config** — `data/config.json`, Settings field, no hardcoded spreadsheet ID · M — 2026-11-12: ID read from `data/config.json` / `CONTENTFORGE_SPREADSHEET_ID`, removed from the code; Settings field still to do
 - [ ] **25. Onboarding docs** — Google Cloud, OAuth, sheet setup, extension, Chrome profile, troubleshooting · M
 - [ ] **26. Security pass** — bridge token, cookie permissions, log redaction, full-history secret scan · M
-- [ ] **27. Publish** — GitHub repo, `v2.1.0` tag, release notes with backup warning · S
+- [~] **27. Publish** — GitHub repo, `v2.1.0` tag, release notes with backup warning · S — 2026-11-12: history scrubbed (spreadsheet ID, Gmail author, creator handles, post IDs; backup bundle + mapping in `backups/`), pushed to **private** `atulkpal/contentforge`, CI green; going public, tag and notes still to do
 
 **Checkpoint G** — fresh clone works per README · no secrets in history · user approves going public
 
