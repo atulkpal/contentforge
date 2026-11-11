@@ -198,3 +198,20 @@ The UI never downloads, discovers or calls Google. It queues work and shows it:
 
 Tasks started in the UI have no Sheet row; their progress is stored on the task
 and shown in the Tasks table on the Downloads and Add content pages.
+
+## INBOX layout (Task ID column)
+
+Since 2026-11-12 the INBOX tab is laid out as: `A:H` inbox, `I` Task ID
+(filled in by ContentForge), `J` blank gutter, `K:N` settings and control
+panels, `O` help.
+
+```
+python inbox_layout_migrate.py --check   # which layout is this sheet in? writes nothing
+python inbox_layout_migrate.py --apply   # move an old sheet to this layout (stop the worker first)
+```
+
+The move inserts one column before J, so panels keep their values, dropdowns
+and formatting. ContentForge reads either layout, and refuses to write panels
+when the layout is not recognised. **Rollback:** delete column J; the panels
+move back to J:N and the old layout is recognised again (the Task ID header in
+I1 can stay).

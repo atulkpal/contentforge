@@ -8,6 +8,7 @@ from pathlib import Path
 from collections import defaultdict
 
 from creator_identity import owner_of, coauthor_names
+import inbox_layout
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -394,39 +395,64 @@ def ensure_inbox(service=None):
     return service
 
 
+def _inbox_layout(tab=None, ttl=5):
+    """``(layout, panel base column)`` for INBOX, from one cached read of A1:O9."""
+    tab = tab or INBOX_TAB
+    grid = _cached_values(f"'{tab}'!A1:O9", ttl=ttl)
+    layout, _reason = inbox_layout.classify(grid)
+    return layout, inbox_layout.PANEL_BASE.get(layout)
+
+
+def _panel_range(rows, first, last=None, tab=None):
+    """A1 range for panel columns ``first..last`` (0 = label column) on ``rows``."""
+    layout, base = _inbox_layout(tab)
+    if base is None:
+        raise RuntimeError(
+            "The INBOX layout is not recognised, so ContentForge will not write to its panels. "
+            "Run: python inbox_layout_migrate.py --check"
+        )
+    a, b = rows
+    left = inbox_layout.col(base + first)
+    right = inbox_layout.col(base + (first if last is None else last))
+    return f"'{tab or INBOX_TAB}'!{left}{a}:{right}{b}"
+
+
 def _ensure_remote_panels(service):
-    # J:M holds two compact panels; I is intentionally blank as a visual gutter.
-    values = [
-        ["", "", "", "", "", "", "", "", "", "CONTENTFORGE SETTINGS", "", "", ""],
-        ["", "", "", "", "", "", "", "", "", "Batch Size", "10", "", ""],
-        ["", "", "", "", "", "", "", "", "", "", "", "", ""],
-        ["", "", "", "", "", "", "", "", "", "CONTENTFORGE CONTROL", "", "", ""],
-        ["", "", "", "", "", "", "", "", "", "Global Command", "RUN", "", ""],
-        ["", "", "", "", "", "", "", "", "", "Worker Status", "IDLE", "", ""],
-        ["", "", "", "", "", "", "", "", "", "Last Message", "", "", ""],
-        ["", "", "", "", "", "", "", "", "", "Last Poll", "", "", ""],
+    """Write the settings/control panels and help where the layout keeps them.
+
+    Old sheets keep J:M + N until ``migrate_inbox_layout`` moves them; new and
+    empty sheets get K:N + O. An unrecognised layout is left alone.
+    """
+    layout, base = _inbox_layout(ttl=0)
+    if base is None:
+        print("ContentForge: INBOX layout not recognised; panels left untouched.")
+        return
+    defaults = [
+        ["CONTENTFORGE SETTINGS", "", "", ""],
+        ["Batch Size", "10", "", ""],
+        ["", "", "", ""],
+        ["CONTENTFORGE CONTROL", "", "", ""],
+        ["Global Command", "RUN", "", ""],
+        ["Worker Status", "IDLE", "", ""],
+        ["Last Message", "", "", ""],
+        ["Last Poll", "", "", ""],
     ]
-    existing = _cached_values(f"'{INBOX_TAB}'!J1:M8", ttl=0) if _SERVICE else []
-    # Preserve user selections and values when panel already exists.
+    panel = f"'{INBOX_TAB}'!{inbox_layout.col(base)}1:{inbox_layout.col(base + 3)}8"
+    existing = _cached_values(panel, ttl=0)
+    # Preserve user selections and values when the panel already exists.
     if existing and any(any(c for c in row) for row in existing):
-        current = [row + [""] * (4-len(row)) for row in existing]
-        if len(current) < 8: current += [[""]*4 for _ in range(8-len(current))]
-        if not current[0][0]: current[0][0] = "CONTENTFORGE SETTINGS"
-        if not current[1][0]: current[1][0] = "Batch Size"
-        if not current[1][1]: current[1][1] = "10"
-        if not current[3][0]: current[3][0] = "CONTENTFORGE CONTROL"
-        if not current[4][0]: current[4][0] = "Global Command"
-        if not current[4][1]: current[4][1] = "RUN"
-        if not current[5][0]: current[5][0] = "Worker Status"
-        if not current[5][1]: current[5][1] = "IDLE"
-        values = current
+        values = [row + [""] * (4 - len(row)) for row in existing]
+        values += [[""] * 4 for _ in range(8 - len(values))]
+        for r, row in enumerate(defaults):
+            for c in (0, 1):
+                if row[c] and not values[r][c]:
+                    values[r][c] = row[c]
     else:
-        values = [row[9:13] for row in values]
+        values = defaults
     service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!J1:M8",
+        spreadsheetId=SPREADSHEET_ID, range=panel,
         valueInputOption="USER_ENTERED", body={"values": values}
     ).execute()
-    # Help panel starts at N1, outside the fixed A:H inbox.
     help_rows = [
         ["CONTENTFORGE HELP"],
         ["1. Paste a YouTube URL, Instagram Reel URL or Instagram profile URL in column A."],
@@ -436,33 +462,75 @@ def _ensure_remote_panels(service):
         ["Global Command: RUN permits work; PAUSE waits safely; STOP halts between files."],
         ["Batch Size controls the maximum number downloaded per pass (1–50)."],
         ["The PC and ContentForge must remain running. Instagram access must remain authorised."],
-        ["Existing Chrome extension collection remains available as a manual fallback."],
+        ["Column I (Task ID) is filled in by ContentForge. Do not edit it; clear it to re-issue a row."],
     ]
     service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!N1",
+        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!{inbox_layout.col(base + 4)}1",
         valueInputOption="RAW", body={"values": help_rows}
     ).execute()
-    # Dropdown validation and visual layout.
     sid = _sheet_map(service).get(INBOX_TAB)
     if sid is not None:
+        value_col = base + 1
+        header_fmt = {"userEnteredFormat": {"backgroundColor": {"red": 0.12, "green": 0.1, "blue": 0.1}, "textFormat": {"foregroundColor": {"red": 1, "green": 1, "blue": 1}, "bold": True}}}
         requests = [
-            {"setDataValidation":{"range":{"sheetId":sid,"startRowIndex":1,"endRowIndex":1000,"startColumnIndex":2,"endColumnIndex":3},
-             "rule":{"condition":{"type":"ONE_OF_LIST","values":[{"userEnteredValue":v} for v in ["DISCOVER","DOWNLOAD","CANCEL","RETRY"]]},"strict":True,"showCustomUi":True}}},
-            {"setDataValidation":{"range":{"sheetId":sid,"startRowIndex":1,"endRowIndex":2,"startColumnIndex":10,"endColumnIndex":11},
-             "rule":{"condition":{"type":"ONE_OF_LIST","values":[{"userEnteredValue":str(v)} for v in [5,10,15,20,25,50]]},"strict":True,"showCustomUi":True}}},
-            {"setDataValidation":{"range":{"sheetId":sid,"startRowIndex":4,"endRowIndex":5,"startColumnIndex":10,"endColumnIndex":11},
-             "rule":{"condition":{"type":"ONE_OF_LIST","values":[{"userEnteredValue":v} for v in ["RUN","PAUSE","STOP"]]},"strict":True,"showCustomUi":True}}},
-            {"repeatCell":{"range":{"sheetId":sid,"startRowIndex":0,"endRowIndex":1,"startColumnIndex":9,"endColumnIndex":13},"cell":{"userEnteredFormat":{"backgroundColor":{"red":0.12,"green":0.18,"blue":0.35},"textFormat":{"foregroundColor":{"red":1,"green":1,"blue":1},"bold":True}}},"fields":"userEnteredFormat"}},
-            {"repeatCell":{"range":{"sheetId":sid,"startRowIndex":3,"endRowIndex":4,"startColumnIndex":9,"endColumnIndex":13},"cell":{"userEnteredFormat":{"backgroundColor":{"red":0.12,"green":0.18,"blue":0.35},"textFormat":{"foregroundColor":{"red":1,"green":1,"blue":1},"bold":True}}},"fields":"userEnteredFormat"}},
-            {"updateDimensionProperties":{"range":{"sheetId":sid,"dimension":"COLUMNS","startIndex":8,"endIndex":9},"properties":{"pixelSize":28},"fields":"pixelSize"}},
-            {"updateDimensionProperties":{"range":{"sheetId":sid,"dimension":"COLUMNS","startIndex":13,"endIndex":14},"properties":{"pixelSize":440},"fields":"pixelSize"}},
+            {"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": 1000, "startColumnIndex": 2, "endColumnIndex": 3},
+             "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in ["DISCOVER", "DOWNLOAD", "CANCEL", "RETRY"]]}, "strict": True, "showCustomUi": True}}},
+            {"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": 2, "startColumnIndex": value_col, "endColumnIndex": value_col + 1},
+             "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": str(v)} for v in [5, 10, 15, 20, 25, 50]]}, "strict": True, "showCustomUi": True}}},
+            {"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 4, "endRowIndex": 5, "startColumnIndex": value_col, "endColumnIndex": value_col + 1},
+             "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in ["RUN", "PAUSE", "STOP"]]}, "strict": True, "showCustomUi": True}}},
+            {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": base, "endColumnIndex": base + 4}, "cell": header_fmt, "fields": "userEnteredFormat(backgroundColor,textFormat)"}},
+            {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 3, "endRowIndex": 4, "startColumnIndex": base, "endColumnIndex": base + 4}, "cell": header_fmt, "fields": "userEnteredFormat(backgroundColor,textFormat)"}},
+            {"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": base - 1, "endIndex": base}, "properties": {"pixelSize": 28}, "fields": "pixelSize"}},
+            {"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": base + 4, "endIndex": base + 5}, "properties": {"pixelSize": 440}, "fields": "pixelSize"}},
         ]
-        service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID,body={"requests":requests}).execute()
-    # Retire legacy dedicated tabs after migrating their values into the side panels.
-    tab_map = _sheet_map(service)
-    legacy_delete = [{"deleteSheet":{"sheetId":tab_map[name]}} for name in (CONTROL_TAB, SETTINGS_TAB) if name in tab_map]
-    if legacy_delete:
-        service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID,body={"requests":legacy_delete}).execute()
+        if layout != inbox_layout.OLD:
+            requests.append({"updateCells": {
+                "range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 8, "endColumnIndex": 9},
+                "rows": [{"values": [{"userEnteredValue": {"stringValue": inbox_layout.TASK_ID_HEADER}}]}],
+                "fields": "userEnteredValue"}})
+        service.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": requests}).execute()
+
+
+def migrate_inbox_layout(tab=None, dry_run=False, service=None):
+    """Move INBOX to the Task ID layout (plan Task 21). Safe to run repeatedly.
+
+    Returns a report. Writes nothing if the sheet is already migrated, if the
+    layout is not exactly the one expected, or with ``dry_run``.
+    """
+    tab = tab or INBOX_TAB
+    service = service or _service()
+    def read():
+        return service.spreadsheets().values().get(
+            spreadsheetId=SPREADSHEET_ID, range=f"'{tab}'!A:O").execute().get("values", [])
+    before = read()
+    layout, reason = inbox_layout.classify(before)
+    report = {"tab": tab, "layout": layout, "reason": reason, "rows": max(0, len(before) - 1), "written": False}
+    if layout == inbox_layout.NEW:
+        report["status"] = "already migrated; nothing written"
+        return report
+    if layout != inbox_layout.OLD:
+        report["status"] = "aborted: unexpected layout; nothing written"
+        return report
+    if dry_run:
+        report["status"] = "would insert a column before J and add the Task ID header"
+        return report
+    sid = _sheet_map(service).get(tab)
+    if sid is None:
+        report["status"] = f"aborted: tab {tab!r} not found"
+        return report
+    service.spreadsheets().batchUpdate(
+        spreadsheetId=SPREADSHEET_ID, body={"requests": inbox_layout.migration_requests(sid)}
+    ).execute()
+    report["written"] = True
+    _invalidate_reads()
+    after = read()
+    report["layout_after"], _ = inbox_layout.classify(after)
+    pad = lambda grid: [list(r[:8]) + [""] * (8 - len(r[:8])) for r in grid]  # noqa: E731
+    report["a_to_h_unchanged"] = pad(before) == pad(after)
+    report["task_ids_unchanged"] = [r[8] if len(r) > 8 else "" for r in before[1:]] == [r[8] if len(r) > 8 else "" for r in after[1:]]
+    report["status"] = "migrated" if report["layout_after"] == inbox_layout.NEW else "migrated, but the result was not recognised"
+    return report
 
 
 def get_inbox_rows(ensure=True):
@@ -521,7 +589,7 @@ def update_inbox_row(row_number, status, result="", content_ids="", command=None
 
 def get_control():
     ensure_inbox()
-    values = _cached_values(f"'{INBOX_TAB}'!J5:K8")
+    values = _cached_values(_panel_range((5, 8), 0, 1))
     result = {}
     for row in values:
         if len(row) > 1 and row[0]: result[str(row[0])] = row[1]
@@ -533,15 +601,15 @@ def set_control_status(status, message=""):
     stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     # One write for the three contiguous cells instead of three round trips.
     _execute_with_backoff(service.spreadsheets().values().update(
-        spreadsheetId=SPREADSHEET_ID, range=f"'{INBOX_TAB}'!K6:K8",
+        spreadsheetId=SPREADSHEET_ID, range=_panel_range((6, 8), 1),
         valueInputOption="RAW",
         body={"values": [[str(status)], [str(message)[:500]], [stamp]]}))
-    _invalidate_reads(f"'{INBOX_TAB}'!J5:K8")
+    _invalidate_reads(_panel_range((5, 8), 0, 1))
 
 
 def get_settings():
     ensure_inbox()
-    values = _cached_values(f"'{INBOX_TAB}'!J1:K2")
+    values = _cached_values(_panel_range((1, 2), 0, 1))
     batch = 10
     if len(values)>1 and len(values[1])>1:
         try: batch = int(values[1][1])
