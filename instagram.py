@@ -1,7 +1,7 @@
 """Instagram acquisition: browser-assisted profile discovery + gallery-dl media downloads.
 The browser uses a dedicated local Chrome profile; login/session data never leaves this PC.
 """
-import json, re, shutil, subprocess, time, os
+import json, re, shutil, subprocess, time, os, uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -12,6 +12,9 @@ BROWSER_PROFILE = DATA_ROOT / "instagram_browser_profile"
 SESSION_COOKIES = DATA_ROOT / "instagram_session_cookies.txt"
 MEDIA_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".webp", ".gif"}
 SHORTCODE_RE = re.compile(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)")
+SCAN_REQUEST_DIR = "scan_requests"
+SCAN_RESULT_DIR = "scan_results"
+SCAN_RESULT_TTL = 30 * 60  # contract §6.4: an older result is discarded unread
 
 class InstagramError(RuntimeError):
     pass
@@ -40,6 +43,163 @@ def _write_netscape_cookies(cookies, path: Path):
 def _worker_paths():
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
     return DATA_ROOT / "instagram_browser_state.json", DATA_ROOT / "instagram_browser_control.json", DATA_ROOT / "instagram_browser_worker.log"
+
+
+def _scan_paths(create=True):
+    """Request and result folders beside the browser state file.
+
+    Deriving them from ``_worker_paths`` keeps tests and non-default data
+    folders self-contained: patching the browser paths moves the scan files too.
+    """
+    state_path, _, _ = _worker_paths()
+    request_dir = state_path.parent / SCAN_REQUEST_DIR
+    result_dir = state_path.parent / SCAN_RESULT_DIR
+    if create:
+        request_dir.mkdir(parents=True, exist_ok=True)
+        result_dir.mkdir(parents=True, exist_ok=True)
+    return request_dir, result_dir
+
+
+def profile_username(url: str) -> str:
+    """The profile handle in ``instagram.com/<handle>/``, or an empty string."""
+    parts = [part for part in urlparse(str(url or "")).path.split("/") if part]
+    return parts[0].lstrip("@") if len(parts) == 1 else ""
+
+
+def request_scan(task_id: str, url: str | None = None, limit: int = 50):
+    """Queue one browser request under its own task ID (contract §6).
+
+    A later request for the same task replaces the earlier one but keeps its
+    place in the queue, and any result left over from a previous run is
+    removed so it can never be mistaken for the fresh scan.
+    """
+    task_id = str(task_id or "").strip()
+    if not task_id:
+        raise InstagramError("A browser scan needs a task id.")
+    request_dir, result_dir = _scan_paths()
+    try:
+        (result_dir / f"{task_id}.json").unlink()
+    except FileNotFoundError:
+        pass
+    request_path = request_dir / f"{task_id}.json"
+    requested_at = time.time()
+    try:
+        earlier = json.loads(request_path.read_text(encoding="utf-8"))
+        requested_at = float(earlier.get("requested_at") or requested_at)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    payload = {
+        "task_id": task_id,
+        "url": url,
+        "limit": int(limit),
+        "requested_at": requested_at,
+    }
+    _write_browser_state(request_path, payload)
+    return payload
+
+
+def read_scan_requests():
+    """Every queued scan request, oldest first."""
+    request_dir, _ = _scan_paths(create=False)
+    requests = []
+    for path in request_dir.glob("*.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        payload.setdefault("task_id", path.stem)
+        payload.setdefault("requested_at", path.stat().st_mtime)
+        requests.append(payload)
+    return sorted(requests, key=lambda item: float(item.get("requested_at") or 0))
+
+
+def next_scan_request():
+    """The oldest request that has no result yet, or ``None``.
+
+    Answered requests are removed here, so a crash mid-scan leaves the request
+    on disk for the next browser worker to pick up.
+    """
+    request_dir, result_dir = _scan_paths(create=False)
+    for payload in read_scan_requests():
+        task_id = str(payload.get("task_id") or "")
+        if not task_id:
+            continue
+        if (result_dir / f"{task_id}.json").exists():
+            try:
+                (request_dir / f"{task_id}.json").unlink()
+            except FileNotFoundError:
+                pass
+            continue
+        return payload
+    return None
+
+
+def write_scan_result(task_id: str, status: str, message: str, items=None):
+    """Publish one scan's outcome under its task ID."""
+    _, result_dir = _scan_paths()
+    payload = {
+        "task_id": str(task_id),
+        "status": str(status),
+        "message": str(message or ""),
+        "items": list(items or []),
+        "completed_at": time.time(),
+    }
+    _write_browser_state(result_dir / f"{str(task_id)}.json", payload)
+    return payload
+
+
+def read_scan_result(task_id: str):
+    """The result for exactly this task, or ``None``."""
+    _, result_dir = _scan_paths(create=False)
+    path = result_dir / f"{str(task_id)}.json"
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or str(payload.get("task_id") or "") != str(task_id):
+        return None
+    return payload
+
+
+def scan_result_expired(result, now=None) -> bool:
+    """True when a result is older than ``SCAN_RESULT_TTL`` (contract §6.4)."""
+    try:
+        completed = float((result or {}).get("completed_at"))
+    except (TypeError, ValueError):
+        return True
+    return (time.time() if now is None else now) - completed > SCAN_RESULT_TTL
+
+
+def browser_is_down() -> bool:
+    """The browser worker reported a failure or closed, and its process is gone.
+
+    A transient ``error`` status from one scan is not enough: that error was
+    already written to the scan's own result file, and the browser keeps
+    serving the queue.
+    """
+    current = get_browser_state()
+    status = str(current.get("status") or "").lower()
+    return status in {"error", "closed"} and not _worker_is_alive(current)
+
+
+def clear_scan_result(task_id: str) -> None:
+    _, result_dir = _scan_paths(create=False)
+    try:
+        (result_dir / f"{str(task_id)}.json").unlink()
+    except FileNotFoundError:
+        pass
+
+
+def finish_scan_request(task_id: str) -> None:
+    request_dir, _ = _scan_paths(create=False)
+    try:
+        (request_dir / f"{str(task_id)}.json").unlink()
+    except FileNotFoundError:
+        pass
 
 
 def get_browser_state():
@@ -86,7 +246,9 @@ def start_browser_session(url: str | None = None, limit: int = 50):
 
     state_path, control_path, log_path = _worker_paths()
     current = get_browser_state()
-    reusable_statuses = {"starting", "ready", "scanned", "login_required"}
+    # ``closing`` counts as live: launching a second worker against a Chrome
+    # that is shutting down would fail; the worker relaunches once it is gone.
+    reusable_statuses = {"starting", "ready", "scanned", "login_required", "closing"}
 
     # A status file can outlive its process. Only reuse it when its worker PID
     # still exists; otherwise the old early-return left Sheets jobs stuck forever.
@@ -141,26 +303,33 @@ def start_browser_session(url: str | None = None, limit: int = 50):
         raise InstagramError(message) from exc
 
 
-def send_browser_action(action: str, url: str | None = None):
+def send_browser_action(action: str, url: str | None = None, task_id: str | None = None):
+    """Ask the dedicated browser to scan.
+
+    Scans are queued under a task ID so two requests never share a slot. The
+    old single control file is kept for ``close`` only.
+    """
     if action not in {"scan", "scan_profile", "close"}:
         raise InstagramError("Unsupported browser action.")
+    if action in {"scan", "scan_profile"}:
+        request_scan(task_id or uuid.uuid4().hex, url=url)
+        return
     _, control_path, _ = _worker_paths()
-    control_path.write_text(json.dumps({"action":action, "url":url, "requested_at":time.time()}), encoding="utf-8")
+    control_path.write_text(json.dumps({"action": action, "requested_at": time.time()}), encoding="utf-8")
 
 
-def request_automatic_profile_scan(url: str, limit: int = 50):
-    """Ask the installed ContentForge Chrome extension to scan a profile automatically."""
+def request_automatic_profile_scan(url: str, limit: int = 50, task_id: str | None = None):
+    """Ask the installed ContentForge Chrome worker to scan a profile automatically."""
     if not is_profile_url(url):
         raise InstagramError("The submitted Instagram URL is not a profile URL.")
     state = start_browser_session(limit=limit)
     if str(state.get("status", "")).lower() in {"error", "closed"}:
         raise InstagramError(state.get("message", "Instagram Chrome worker could not start."))
-    # Do not route automatic jobs through the manual extension inbox. The dedicated
-    # ContentForge Chrome worker owns this command and navigates directly to the URL.
-    send_browser_action("scan_profile", url=url)
+    # The dedicated worker owns this request and navigates directly to the URL.
+    request_scan(task_id or uuid.uuid4().hex, url=url, limit=limit)
     return {
         "status": "scanning",
-        "message": "Automatic profile scan sent to the dedicated ContentForge browser. Opening the requested profile…",
+        "message": "Automatic profile scan queued for the dedicated ContentForge browser. Opening the requested profile…",
     }
 
 

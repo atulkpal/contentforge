@@ -205,16 +205,17 @@ Any failure aborts before step 3, leaving A–H intact and the sheet usable.
 Replaces the single control/result slot (finding F1).
 
 ```
-data/scan_requests/<task_id>.json   {"task_id", "url", "limit", "created_at"}
-data/scan_results/<task_id>.json    {"task_id", "status", "items", "message", "discovered_total", "created_at"}
+data/scan_requests/<task_id>.json   {"task_id", "url", "limit", "requested_at"}
+data/scan_results/<task_id>.json    {"task_id", "status", "items", "message", "completed_at"}
 ```
 
 Rules:
 
-1. The worker lists `scan_requests/`, sorts by `created_at`, processes the oldest, then deletes the request file.
+1. The browser lists `scan_requests/`, sorts by `requested_at`, processes the oldest, then deletes the request file. Re-requesting a task keeps its original `requested_at`, so a resumed scan keeps its place in the queue.
 2. It writes exactly one result file named after the task, atomically (temp file + `os.replace`).
-3. The app consumes a result only if a `RUNNING` task exists with that `task_id`. It deletes the result file after import.
+3. The worker consumes a result only for the task it holds with that `task_id`, and only while that task has a scan in flight (a `SCAN_REQUESTED` event not followed by `REOPENED`, `CANCELLED` or `SUPERSEDED`). Otherwise the file is discarded and a fresh scan is requested. It deletes the result file after import.
 4. A result older than 30 minutes is deleted unread and the task is failed with `scan result expired`.
+   A `scanned` result with no new links completes the task (`IMPORTED`); only `error` results fail it. A browser `error` status fails the running task only when the browser process is gone, because a per-scan error already lives in that scan's own result file.
 5. At most one scan runs at a time, because Chrome can only show one profile. Queueing is explicit, not implicit.
 6. The legacy `instagram_browser_control.json` / `state.result` path is removed for scans. The state file still carries the human-readable status message.
 

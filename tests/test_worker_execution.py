@@ -83,7 +83,7 @@ class Env:
         options = {
             "remote_enabled": False,
             "batch_size": 10,
-            "catalogue_sync": lambda assets: None,
+            "catalogue_sync": lambda assets, **kwargs: None,
             "logger": quiet_logger(),
             "lock_path": self.tmp_path / "worker.lock",
             "heartbeat_path": self.tmp_path / "heartbeat.json",
@@ -178,7 +178,11 @@ def test_a_discovery_error_fails_the_task_not_the_worker(env, monkeypatch):
     assert w.current_task is None
 
 
-def test_profile_discover_is_deferred_and_an_individual_url_still_runs(env, monkeypatch):
+def test_profile_discover_goes_to_the_browser_queue_and_an_individual_url_does_not(env, monkeypatch):
+    """Task 15 replaced the Task 14 deferral: a profile scan now runs through
+    its own browser request file, while an individual URL never touches it."""
+    import instagram
+
     profile = "https://www.instagram.com/someone/"
     single = "https://example.com/post/2"
     env.task("profile", profile, "DISCOVER")
@@ -187,13 +191,22 @@ def test_profile_discover_is_deferred_and_an_individual_url_still_runs(env, monk
         {"platform": "YouTube", "creator": "Chan", "title": "One",
          "source_url": single, "extractor_id": "AAA"},
     ])
+    requested = []
 
-    w = env.worker()
-    summary = w.tick()
+    def request(url, limit=50, task_id=None):
+        requested.append(task_id)
+        instagram.request_scan(task_id, url=url, limit=limit)
+        instagram.write_scan_result(task_id, "scanned", "Profile scan: 0 new links", [])
 
-    assert summary["executed"] == "single"
-    assert task_store.get_task("profile")["status"] == "QUEUED"
-    assert env.status_of(profile) == "", "a deferred scan must not write to the sheet"
+    monkeypatch.setattr(instagram, "request_automatic_profile_scan", request)
+    monkeypatch.setattr(instagram, "browser_is_down", lambda: False)
+
+    w = env.worker(scan_poll=0, scan_timeout=5)
+    assert w.tick()["executed"] == "profile"
+    assert w.tick()["executed"] == "single"
+
+    assert requested == ["profile"]
+    assert task_store.get_task("profile")["status"] == "DONE"
     assert task_store.get_task("single")["status"] == "DONE"
 
 

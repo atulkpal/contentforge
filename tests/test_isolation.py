@@ -9,7 +9,6 @@ Run every test for real with::
 """
 from __future__ import annotations
 
-import json
 
 import pytest
 
@@ -64,9 +63,8 @@ def test_status_write_follows_the_task_when_rows_shift(sheet):
 
 
 
-@pytest.mark.xfail(strict=True, reason="F1: one global scan slot loses the earlier request (contract §6, Task 15)")
 def test_second_scan_request_does_not_destroy_the_first(monkeypatch, tmp_path):
-    """Two queued profile scans must both remain recoverable."""
+    """Two queued profile scans must both remain recoverable (F1, fixed by Task 15)."""
     import instagram
 
     state_path = tmp_path / "state.json"
@@ -74,17 +72,13 @@ def test_second_scan_request_does_not_destroy_the_first(monkeypatch, tmp_path):
     log_path = tmp_path / "worker.log"
     monkeypatch.setattr(instagram, "_worker_paths", lambda: (state_path, control_path, log_path))
 
-    instagram.send_browser_action("scan_profile", "https://www.instagram.com/alpha/")
-    instagram.send_browser_action("scan_profile", "https://www.instagram.com/beta/")
+    instagram.send_browser_action("scan_profile", "https://www.instagram.com/alpha/", task_id="t-alpha")
+    instagram.send_browser_action("scan_profile", "https://www.instagram.com/beta/", task_id="t-beta")
 
-    pending = control_path.read_text(encoding="utf-8") if control_path.exists() else ""
-    request_dir = tmp_path / "scan_requests"
-    if request_dir.is_dir():
-        pending += "".join(path.read_text(encoding="utf-8") for path in request_dir.glob("*.json"))
+    pending = [request["url"] for request in instagram.read_scan_requests()]
 
-    payload = json.loads(pending) if pending.strip().startswith("{") else {"raw": pending}
-    if isinstance(payload, dict) and "requests" in payload:
-        pending = json.dumps(payload["requests"])
-
-    assert "alpha" in pending, "the first scan request must not be overwritten by the second"
-    assert "beta" in pending, "the second scan request must be queued as well"
+    assert pending == [
+        "https://www.instagram.com/alpha/",
+        "https://www.instagram.com/beta/",
+    ], "each request keeps its own file, oldest first"
+    assert not control_path.exists(), "scans no longer use the single control slot"

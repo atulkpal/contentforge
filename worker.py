@@ -37,6 +37,8 @@ LOG_FILE = LOGS / "worker.log"
 
 HEARTBEAT_INTERVAL = 10.0
 DEFAULT_POLL = 15.0
+SCAN_TIMEOUT = 300.0
+SCAN_POLL = 2.0
 STILL_ACTIVE = 259
 READY_STATUSES = ("RECEIVED", "QUEUED", "STALLED")
 
@@ -171,7 +173,8 @@ class Worker:
 
     def __init__(self, *, poll_interval=DEFAULT_POLL, dry_run=False, remote_enabled=None,
                  lock_path=LOCK_FILE, heartbeat_path=HEARTBEAT_FILE, logger=None,
-                 batch_size=None, catalogue_sync=None):
+                 batch_size=None, catalogue_sync=None, scan_timeout=SCAN_TIMEOUT,
+                 scan_poll=SCAN_POLL):
         self.poll_interval = float(poll_interval)
         self.dry_run = bool(dry_run)
         self.remote_enabled = (
@@ -191,6 +194,9 @@ class Worker:
         self.last_summary = {}
         self.batch_size = int(batch_size) if batch_size else None
         self.catalogue_sync = catalogue_sync
+        self._dirty_content_ids = set()
+        self.scan_timeout = float(scan_timeout)
+        self.scan_poll = float(scan_poll)
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -215,6 +221,10 @@ class Worker:
         if not self.started:
             return
         self.status = "STOPPED"
+        try:
+            self.flush_catalogue()
+        except Exception:  # noqa: BLE001 - stopping must not fail on Sheets
+            self.log.exception("final catalogue sync failed")
         try:
             self.heartbeat()
         except OSError:
@@ -287,13 +297,6 @@ class Worker:
                 self.log.exception("could not read the batch size")
         return 10
 
-    def _deferred(self, task) -> bool:
-        """Work this build cannot run yet: a profile scan needs the browser."""
-        if str(task.get("command") or "").upper() != "DISCOVER":
-            return False
-        url = str(task.get("source_url") or "")
-        return bool(url) and instagram.is_profile_url(url) and "instagram.com" in url.lower()
-
     def tick(self):
         """Reconcile, reap stalls, then run at most one task."""
         self.heartbeat(status="POLLING")
@@ -329,6 +332,7 @@ class Worker:
         }
 
         if self.dry_run or not ready:
+            self.flush_catalogue()
             self.heartbeat(status="IDLE", reaped=reaped)
             self.log.info("queue ready=%d reaped=%d", self.queue_depth, len(reaped))
             return self.last_summary
@@ -339,8 +343,7 @@ class Worker:
             self.heartbeat(status="PAUSED", reaped=reaped)
             return self.last_summary
 
-        deferred = {task["task_id"] for task in ready if self._deferred(task)}
-        task = task_store.claim(self.worker_id, exclude=deferred)
+        task = task_store.claim(self.worker_id)
         if task is None:
             self.heartbeat(status="IDLE", reaped=reaped)
             return self.last_summary
@@ -366,6 +369,9 @@ class Worker:
 
         ready = task_store.list_tasks(list(READY_STATUSES), limit=10000)
         self.queue_depth = len(ready)
+        if not ready:
+            # The burst is over: one catalogue write for everything it changed.
+            self.flush_catalogue()
         self.heartbeat(status="IDLE", reaped=reaped)
         return self.last_summary
 
@@ -374,13 +380,11 @@ class Worker:
     def execute_one(self, task) -> None:
         command = str(task.get("command") or "").upper()
         if command == "DISCOVER":
-            if self._deferred(task):
-                task_store.release(
-                    task["task_id"], self.worker_id,
-                    reason="profile scan awaiting the browser", event="DEFERRED",
-                )
-                return
-            self._run_discover(task)
+            url = str(task.get("source_url") or "").strip()
+            if url and instagram.is_profile_url(url) and "instagram.com" in url.lower():
+                self._run_profile_discover(task)
+            else:
+                self._run_discover(task)
             return
         if command in {"DOWNLOAD", "RETRY"}:
             self._run_download(task, only_failed=command == "RETRY")
@@ -410,14 +414,34 @@ class Worker:
         if task_store.fail(task["task_id"], self.worker_id, error):
             self._write(task, "FAILED", error, command="")
 
-    def _mirror_catalogue(self) -> None:
+    def _mirror_catalogue(self, content_ids="") -> None:
+        """Remember which catalogue rows changed; ``flush_catalogue`` writes them.
+
+        Syncing after every task held up the next row for minutes, so the
+        Sheet is brought up to date once the queue has drained.
+        """
         if not self.remote_enabled:
             return
+        ids = content_ids.split(",") if isinstance(content_ids, str) else list(content_ids or [])
+        self._dirty_content_ids.update(v.strip() for v in ids if str(v).strip())
+
+    def flush_catalogue(self) -> None:
+        """Write the changed creators' tabs and the master tab, if anything changed."""
+        if not self.remote_enabled or not self._dirty_content_ids:
+            return
+        pending = set(self._dirty_content_ids)
         sync = self.catalogue_sync or sheets_sync.sync_catalogue
+        started = time.monotonic()
         try:
-            sync(get_assets())
+            sync(get_assets(), only_content_ids=pending)
         except Exception:
-            self.log.exception("catalogue sync failed")
+            self.log.exception("catalogue sync failed; it will be retried")
+            return
+        self._dirty_content_ids -= pending
+        self.log.info(
+            "catalogue synced for %d changed items in %.1fs",
+            len(pending), time.monotonic() - started,
+        )
 
     def _run_discover(self, task) -> None:
         url = str(task.get("source_url") or "").strip()
@@ -438,7 +462,153 @@ class Worker:
         content_ids = ", ".join(imported["ids"])[:45000]
         if task_store.complete(task["task_id"], self.worker_id, result=result, content_ids=content_ids):
             self._write(task, "IMPORTED", result, content_ids=content_ids, command="")
-            self._mirror_catalogue()
+            self._mirror_catalogue(content_ids)
+
+    @staticmethod
+    def _scan_in_flight(task_id) -> bool:
+        """This execution of the task asked the browser for a scan.
+
+        True when the latest ``SCAN_REQUESTED`` event is not followed by a
+        reopen, cancel or supersede, i.e. the result on disk answers this run.
+        """
+        in_flight = False
+        for event in task_store.events(task_id):
+            name = str(event.get("event") or "")
+            if name == "SCAN_REQUESTED":
+                in_flight = True
+            elif name in {"REOPENED", "CANCELLED", "SUPERSEDED"}:
+                in_flight = False
+        return in_flight
+
+    def _run_profile_discover(self, task) -> None:
+        """Scan a profile through the dedicated browser, one request per task."""
+        task_id = task["task_id"]
+        url = str(task.get("source_url") or "").strip()
+        if not url:
+            self._fail_task(task, "Source URL is empty")
+            return
+
+        result = instagram.read_scan_result(task_id)
+        if result is not None and not self._scan_in_flight(task_id):
+            # Left over from an execution that was cancelled or reopened
+            # since; it must never be applied to this run.
+            instagram.clear_scan_result(task_id)
+            result = None
+        if result is None:
+            # New links per scan follow the sheet's Batch Size, like the old app.
+            scan_limit = self.batch_size_for_tasks()
+            task_store.record_event(task_id, "SCAN_REQUESTED", url)
+            self._write(
+                task, "DISCOVERING", "Scanning this profile in the dedicated browser…",
+                command="",
+            )
+            try:
+                instagram.request_automatic_profile_scan(url, scan_limit, task_id=task_id)
+            except Exception as exc:
+                self._fail_task(task, str(exc))
+                return
+            deadline = time.monotonic() + self.scan_timeout
+            relaunches = 0
+            while time.monotonic() < deadline:
+                if self.stop_event.is_set():
+                    task_store.release(
+                        task_id, self.worker_id,
+                        reason="worker stopping while the browser scans", event="SCAN_PENDING",
+                    )
+                    self._write(
+                        task, "QUEUED",
+                        "Worker stopped while waiting for the browser; the scan request is kept.",
+                        command="DISCOVER",
+                    )
+                    return
+                if not task_store.renew_lease(task_id, self.worker_id):
+                    return
+                result = instagram.read_scan_result(task_id)
+                if result is not None:
+                    break
+                # Only a dead browser fails this task. An ``error`` status
+                # from another queued request belongs to that request's
+                # result file, not to this task.
+                if instagram.browser_is_down():
+                    # The request file is still queued, so one relaunch lets
+                    # the new browser pick it up. Fail only if that dies too.
+                    if relaunches < 1:
+                        relaunches += 1
+                        self.log.warning("browser down during %s; relaunching once", task_id)
+                        try:
+                            instagram.request_automatic_profile_scan(url, scan_limit, task_id=task_id)
+                            continue
+                        except Exception as exc:  # noqa: BLE001
+                            self._fail_task(task, str(exc))
+                            return
+                    browser = instagram.get_browser_state()
+                    self._fail_task(
+                        task, browser.get("message") or "The Instagram browser stopped."
+                    )
+                    return
+                control = self.control()
+                if control != "RUN":
+                    task_store.release(
+                        task_id, self.worker_id, reason=f"control is {control}"
+                    )
+                    self._write(
+                        task, "PAUSED" if control == "PAUSE" else "STOPPED",
+                        "Paused while waiting for the browser; the scan request is kept.",
+                        command="DISCOVER",
+                    )
+                    return
+                self.heartbeat(status="RUNNING")
+                time.sleep(self.scan_poll)
+            else:
+                task_store.release(
+                    task_id, self.worker_id,
+                    reason="the browser did not finish this scan", event="SCAN_PENDING",
+                )
+                self._write(
+                    task, "QUEUED",
+                    "Waiting for the dedicated Instagram browser to finish this scan.",
+                    command="DISCOVER",
+                )
+                return
+
+        instagram.clear_scan_result(task_id)
+        if instagram.scan_result_expired(result):
+            self._fail_task(task, "scan result expired")
+            return
+        status = str(result.get("status") or "").lower()
+        items = list(result.get("items") or [])
+        message = str(result.get("message") or "")
+        if status != "scanned":
+            self._fail_task(task, message or "The profile scan failed.")
+            return
+        if not items:
+            # A fully scanned profile is a finished task, not a failure.
+            result_text = message or "Profile scan: no new links."
+            if task_store.complete(task_id, self.worker_id, result=result_text, content_ids=""):
+                self._write(task, "IMPORTED", result_text, content_ids="", command="")
+            return
+
+        # The requested creator owns every asset from this profile (§10).
+        creator = instagram.profile_username(url)
+        if creator:
+            for item in items:
+                item.setdefault("requested_creator", creator)
+        try:
+            imported = acquisition.import_items(items)
+        except Exception as exc:  # noqa: BLE001
+            self._fail_task(task, str(exc))
+            return
+
+        content_ids = ", ".join(imported["ids"])[:45000]
+        result_text = (
+            f"Profile scan: {len(items)} links · {imported['added']} new · "
+            f"{imported['skipped']} already catalogued"
+        )
+        if task_store.complete(
+            task_id, self.worker_id, result=result_text, content_ids=content_ids
+        ):
+            self._write(task, "IMPORTED", result_text, content_ids=content_ids, command="")
+            self._mirror_catalogue(content_ids)
 
     def _run_download(self, task, only_failed=False) -> None:
         task_id = task["task_id"]
@@ -550,7 +720,7 @@ class Worker:
             result = f"Downloaded {downloaded}/{total} successfully"
             if task_store.complete(task_id, self.worker_id, result=result):
                 self._write(task, "DOWNLOADED", result, content_ids=content_ids, command="")
-        self._mirror_catalogue()
+        self._mirror_catalogue(content_ids)
 
     def _wait(self, seconds) -> None:
         """Sleep in slices so a stop signal and the heartbeat stay responsive."""
