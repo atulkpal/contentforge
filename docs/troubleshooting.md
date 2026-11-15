@@ -89,5 +89,6 @@ they appear. `logs\worker.log` has the detail behind every sheet status.
 | Message | Cause | Fix |
 |---|---|---|
 | "Another ContentForge worker is already running (pid N). Exiting." | A worker is already running (often the logon task) | Nothing: only one may run. This is expected when the launcher starts after the logon task |
+| The same "already running (pid N)" line repeats and the UI still shows the worker offline | Older versions only: the worker crashed and Windows gave its PID to another program | Update ContentForge; the worker now ignores a reused PID. On an older copy, delete `data/worker.lock` once and start the worker |
 | "reconcile failed: … invalid_grant: Token has been expired or revoked" | The Google token was revoked | Settings → **Connect Google account** (or run any Sheets action; the sign-in page opens) |
 | "catalogue sync failed; it will be retried" | A temporary Sheets or network error | Nothing; it retries on the next idle pass |

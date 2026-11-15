@@ -39,26 +39,29 @@ finished download.
 
 ### One instance
 
-On start the worker creates `data/worker.lock` with its PID. A second launch
-reads the PID, checks whether it is alive, and exits with:
+On start the worker creates `data/worker.lock` with its PID and start time. A
+second launch reads the PID, checks whether that process is alive and was
+started no later than the lock (plus a few seconds of slack), and exits with:
 
 ```
 Another ContentForge worker is already running (pid 1234). Exiting.
 ```
 
-If the previous worker crashed, the PID is no longer alive and the lock is
-reclaimed automatically. You never need to delete the lock by hand. If a PID was
-reused by an unrelated process, stop that process or delete
-`data/worker.lock` once; the worker will not delete a lock it does not own.
+If the previous worker crashed, the lock is reclaimed automatically, including
+when Windows has since given the old PID to an unrelated program: that program
+started after the lock was written, so it does not count as the worker. You
+never need to delete the lock by hand.
 
 ### Heartbeat
 
-Every ten seconds the worker rewrites `data/worker_heartbeat.json` atomically:
+Every ten seconds the worker rewrites `data/worker_heartbeat.json` atomically
+(written to a temporary file, flushed to disk, then swapped in, so a power cut
+cannot leave a half-written or zero-filled file):
 
 | Field | Meaning |
 |---|---|
 | `pid`, `worker_id` | The owning process |
-| `started_at`, `updated_at`, `updated_at_epoch` | When it started and last spoke |
+| `started_at`, `started_at_epoch`, `updated_at`, `updated_at_epoch` | When it started and last spoke. The UI's online check and **Stop** button use the start time to ignore a reused PID |
 | `status` | `STARTING`, `POLLING`, `IDLE`, `STOPPED` |
 | `queue_depth` | Tasks waiting to run |
 | `current_task` | The claimed task, if any |
@@ -110,7 +113,7 @@ The catalogue and `downloads/` are not involved. See
 
 | Symptom | Cause | Action |
 |---|---|---|
-| Worker exits immediately | Another worker holds the lock | Check `data/worker.lock`; stop the old process |
+| Worker exits immediately | Another worker holds the lock | Check `data/worker.lock` and Task Manager for a running `python.exe worker.py`; stop the old process |
 | Heartbeat stays `POLLING` | A pass is waiting on Google | Check network and `logs/worker.log` |
 | Heartbeat missing | Worker is not running | Start it; the UI will show offline |
 | Task `STALLED` | The worker stopped mid-task | The next pass requeues it, up to three attempts |
