@@ -75,7 +75,7 @@ def test_second_worker_is_refused(state):
 
 def test_stale_lock_from_a_dead_process_is_reclaimed(state):
     state["lock_path"].write_text(json.dumps({"pid": 424242}), encoding="utf-8")
-    lock = worker.WorkerLock(state["lock_path"], pid_checker=lambda pid: False)
+    lock = worker.WorkerLock(state["lock_path"], pid_checker=lambda pid, started=None: False)
 
     assert lock.acquire() is True
 
@@ -86,7 +86,7 @@ def test_stale_lock_from_a_dead_process_is_reclaimed(state):
 
 def test_release_never_removes_someone_elses_lock(state):
     state["lock_path"].write_text(json.dumps({"pid": 424242}), encoding="utf-8")
-    lock = worker.WorkerLock(state["lock_path"], pid_checker=lambda pid: True)
+    lock = worker.WorkerLock(state["lock_path"], pid_checker=lambda pid, started=None: True)
 
     assert lock.acquire() is False
     assert lock.release() is False
@@ -97,6 +97,28 @@ def test_pid_alive_answers_for_real_processes():
     assert worker.pid_alive(os.getpid()) is True
     assert worker.pid_alive(0) is False
     assert worker.pid_alive(None) is False
+
+
+def test_reused_pid_does_not_count_as_the_worker():
+    """After a crash Windows can hand the worker's PID to another program."""
+    if os.name != "nt":
+        pytest.skip("process start times are read on Windows only")
+    me = os.getpid()
+    assert worker.pid_alive(me, time.time()) is True
+    # A lock written long before this process started belongs to someone else.
+    assert worker.pid_alive(me, time.time() - 86_400) is False
+
+
+def test_lock_held_by_a_reused_pid_is_reclaimed(state):
+    if os.name != "nt":
+        pytest.skip("process start times are read on Windows only")
+    state["lock_path"].write_text(
+        json.dumps({"pid": os.getpid(), "started_at_epoch": time.time() - 86_400}),
+        encoding="utf-8",
+    )
+    lock = worker.WorkerLock(state["lock_path"])
+    assert lock.acquire() is True
+    lock.release()
 
 
 # -- heartbeat and lifecycle ----------------------------------------------

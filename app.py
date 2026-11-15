@@ -80,17 +80,18 @@ def stop_worker() -> bool:
     import signal
     beat = read_heartbeat()
     pid = beat.get("pid")
-    if not pid or not worker_process.pid_alive(pid):
+    started = beat.get("started_at_epoch")
+    if not pid or not worker_process.pid_alive(pid, started):
         return False
     try:
         os.kill(int(pid), signal.SIGTERM)
     except OSError:
         return False
     for _ in range(20):
-        if not worker_process.pid_alive(pid):
+        if not worker_process.pid_alive(pid, started):
             return True
         time.sleep(0.25)
-    return not worker_process.pid_alive(pid)
+    return not worker_process.pid_alive(pid, started)
 
 
 @st.fragment(run_every="5s")

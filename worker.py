@@ -50,12 +50,45 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def pid_alive(pid) -> bool:
+# A process may start a moment before it records its start time, and clock
+# rounding differs between the two sources.
+START_SLACK = 5.0
+
+
+def process_started_at(pid):
+    """When the process with this PID was created, as epoch seconds, or None."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        return None
+    try:
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not ctypes.windll.kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited),
+            ctypes.byref(kernel), ctypes.byref(user),
+        ):
+            return None
+        ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return ticks / 10_000_000 - 11_644_473_600  # FILETIME epoch is 1601
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def pid_alive(pid, started_at_epoch=None) -> bool:
     """True when a process with this PID exists.
 
     Windows has no signal 0, so the process handle is opened with the smallest
     right that answers the question. A stale lock is the normal outcome of a
     crash, not an error.
+
+    Windows reuses PIDs, so after a crash an unrelated program can hold the
+    old worker's PID. When ``started_at_epoch`` (the time the worker recorded
+    at startup) is given, a process created after that moment is a newcomer
+    and does not count.
     """
     try:
         pid = int(pid)
@@ -73,9 +106,18 @@ def pid_alive(pid) -> bool:
             code = ctypes.c_ulong()
             if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return False
-            return code.value == STILL_ACTIVE
+            if code.value != STILL_ACTIVE:
+                return False
         finally:
             ctypes.windll.kernel32.CloseHandle(handle)
+        if started_at_epoch:
+            created = process_started_at(pid)
+            try:
+                if created is not None and created > float(started_at_epoch) + START_SLACK:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
     try:
         os.kill(pid, 0)
         return True
@@ -98,7 +140,7 @@ def worker_alive(heartbeat_path=HEARTBEAT_FILE, max_age=HEARTBEAT_INTERVAL * 3) 
         fresh = time.time() - float(beat.get("updated_at_epoch") or 0) <= max_age
     except (TypeError, ValueError):
         return False
-    return fresh and pid_alive(beat.get("pid"))
+    return fresh and pid_alive(beat.get("pid"), beat.get("started_at_epoch"))
 
 
 def write_json_atomic(path, payload) -> None:
@@ -106,7 +148,11 @@ def write_json_atomic(path, payload) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    with open(temporary, "w", encoding="utf-8") as stream:
+        stream.write(json.dumps(payload, indent=2, ensure_ascii=False))
+        stream.flush()
+        # Without this a power cut can leave the file full of zero bytes.
+        os.fsync(stream.fileno())
     os.replace(temporary, path)
 
 
@@ -133,7 +179,7 @@ class WorkerLock:
             except FileExistsError:
                 holder = self.read()
                 pid = holder.get("pid")
-                if pid and self.pid_checker(pid):
+                if pid and self.pid_checker(pid, holder.get("started_at_epoch")):
                     self.holder = holder
                     return False
                 # The owner is gone. Remove the stale file and try again; the
@@ -212,6 +258,7 @@ class Worker:
         self.log = logger or logging.getLogger("contentforge.worker")
         self.stop_event = threading.Event()
         self.started_at = now_iso()
+        self.started_at_epoch = time.time()
         self.status = "NEW"
         self.started = False
         self.queue_depth = 0
@@ -296,6 +343,7 @@ class Worker:
             "worker_id": self.worker_id,
             "pid": os.getpid(),
             "started_at": self.started_at,
+            "started_at_epoch": self.started_at_epoch,
             "updated_at": now_iso(),
             "updated_at_epoch": time.time(),
             "status": self.status,
