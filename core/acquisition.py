@@ -70,6 +70,39 @@ def select_assets(assets, content_ids):
     return selected
 
 
+def split_content_ids(value):
+    return [part.strip() for part in str(value or "").split(",") if part.strip()]
+
+
+def merge_row_content_ids(assets, previous, found, limit=45000):
+    """The Content IDs a row should carry after another DISCOVER (review #8).
+
+    IDs from earlier discovers that are still waiting (Queued or Failed) are
+    kept in front of the new ones, so discovering twice before downloading
+    loses nothing. Finished ones are dropped so the cell does not grow
+    forever. When nothing is waiting and nothing new was found, the previous
+    value is kept, so DOWNLOAD reports "already downloaded" rather than
+    "Run DISCOVER first".
+    """
+    previous_ids = split_content_ids(previous)
+    waiting = set()
+    for asset in select_assets(assets, previous_ids):
+        if str(asset.get("status") or "").lower() in {"queued", "failed"}:
+            waiting |= {
+                str(asset.get("extractor_id") or ""),
+                str(asset.get("source_url") or ""),
+                str(_content_id(asset, _metadata(asset))),
+            }
+    merged = [value for value in previous_ids if value in waiting]
+    new_ids = split_content_ids(found if isinstance(found, str) else ", ".join(found))
+    for value in new_ids:
+        if value not in merged:
+            merged.append(value)
+    if not merged:
+        return ", ".join(previous_ids)[:limit]
+    return ", ".join(merged)[:limit]
+
+
 def repair_instagram_creator(asset, downloaded_path):
     """Use the gallery-dl sidecar to correct creator metadata and folder placement.
 

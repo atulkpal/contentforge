@@ -611,7 +611,8 @@ class Worker:
             f"Discovered {len(found)} · {imported['added']} new · "
             f"{imported['skipped']} already catalogued"
         )
-        content_ids = ", ".join(imported["ids"])[:45000]
+        content_ids = acquisition.merge_row_content_ids(
+            get_assets(), task.get("content_ids"), imported["ids"])
         if task_store.complete(task["task_id"], self.worker_id, result=result, content_ids=content_ids):
             self._write(task, "IMPORTED", result, content_ids=content_ids, command="")
             self._mirror_catalogue(content_ids)
@@ -806,8 +807,9 @@ class Worker:
         if not items:
             # A fully scanned profile is a finished task, not a failure.
             result_text = message or "Profile scan: no new links."
-            if task_store.complete(task_id, self.worker_id, result=result_text, content_ids=""):
-                self._write(task, "IMPORTED", result_text, content_ids="", command="")
+            content_ids = acquisition.merge_row_content_ids(get_assets(), task.get("content_ids"), [])
+            if task_store.complete(task_id, self.worker_id, result=result_text, content_ids=content_ids):
+                self._write(task, "IMPORTED", result_text, content_ids=content_ids, command="")
             return
 
         # The requested creator owns every asset from this profile (§10).
@@ -821,7 +823,8 @@ class Worker:
             self._fail_task(task, str(exc))
             return
 
-        content_ids = ", ".join(imported["ids"])[:45000]
+        content_ids = acquisition.merge_row_content_ids(
+            get_assets(), task.get("content_ids"), imported["ids"])
         result_text = (
             f"Profile scan: {len(items)} links · {imported['added']} new · "
             f"{imported['skipped']} already catalogued"

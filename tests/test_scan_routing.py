@@ -400,3 +400,45 @@ def test_a_cancel_typed_while_waiting_for_the_browser_stops_the_scan(env, monkey
     row = env.row_of(ALICE)
     assert (row["Status"], row["Command"]) == ("CANCELLED", "")
     assert instagram.read_scan_requests() == []
+
+
+# -- review #8: a second DISCOVER keeps what the row still has to download ---
+
+
+def _discover_again(env, task_id):
+    env.sheet.update(range="'INBOX'!C2", body={"values": [["DISCOVER"]]})
+    import sheet_tasks
+    assert task_id in sheet_tasks.reconcile()["reopened"]
+
+
+def test_discover_twice_before_downloading_keeps_the_first_links(env, monkeypatch):
+    browser = FakeBrowser(monkeypatch, {"alice": media("alice", "A1", "A2")})
+    env.task("alice-task", ALICE, "DISCOVER")
+    w = scan_worker(env)
+    w.tick()
+    assert env.row_of(ALICE)["Content IDs"] == "A1, A2"
+
+    browser.profiles["alice"] = media("alice", "A3")
+    _discover_again(env, "alice-task")
+    w.tick()
+    assert env.row_of(ALICE)["Content IDs"] == "A1, A2, A3"
+
+    browser.profiles["alice"] = []
+    _discover_again(env, "alice-task")
+    w.tick()
+    assert env.row_of(ALICE)["Content IDs"] == "A1, A2, A3", "no new links must not wipe the row"
+    assert task_store.get_task("alice-task")["content_ids"] == "A1, A2, A3"
+
+
+def test_discover_after_downloading_lists_only_the_new_links(env, monkeypatch):
+    browser = FakeBrowser(monkeypatch, {"alice": media("alice", "A1")})
+    env.task("alice-task", ALICE, "DISCOVER")
+    w = scan_worker(env)
+    w.tick()
+    for asset in database.get_assets():
+        database.update_asset_status(asset["id"], "Downloaded")
+
+    browser.profiles["alice"] = media("alice", "A2")
+    _discover_again(env, "alice-task")
+    w.tick()
+    assert env.row_of(ALICE)["Content IDs"] == "A2"
