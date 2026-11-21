@@ -17,6 +17,7 @@ import task_store
 
 DUPLICATE_MESSAGE = "Duplicate Task ID — clear column I to re-issue"
 AMBIGUOUS_MESSAGE = "Task ID appears on more than one row"
+IN_PROGRESS_SHEET_STATES = {"QUEUED", "DISCOVERING", "DOWNLOADING"}
 SHEET_STATUS = {
     "DISCOVER": "IMPORTED",
     "DOWNLOAD": "DOWNLOADED",
@@ -193,12 +194,21 @@ def sync_tasks(rows=None, dry_run=False):
                 summary["cancelled"].append(task_id)
             continue
 
-        if command != str(task.get("command") or "").upper():
-            status = str(task.get("status") or "").upper()
-            if status in {"DONE", "FAILED", "CANCELLED"}:
+        status = str(task.get("status") or "").upper()
+        if status in {"DONE", "FAILED", "CANCELLED"}:
+            # The worker clears the Command cell in the same write that
+            # records the outcome, so a command on a finished row is a fresh
+            # request even when it repeats the last one (DISCOVER again).
+            # While the sheet still shows the run as in progress, that final
+            # write has not landed and the command is the old one.
+            sheet_state = str(row.get("Status") or "").strip().upper()
+            if sheet_state not in IN_PROGRESS_SHEET_STATES:
                 if dry_run or task_store.reopen(task_id, command):
                     summary["reopened"].append(task_id)
-            elif status in {"RECEIVED", "QUEUED"}:
+            continue
+
+        if command != str(task.get("command") or "").upper():
+            if status in {"RECEIVED", "QUEUED"}:
                 if dry_run or task_store.set_command(task_id, command):
                     summary["reopened"].append(task_id)
     return summary

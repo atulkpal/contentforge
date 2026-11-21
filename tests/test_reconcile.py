@@ -190,6 +190,39 @@ def test_a_new_command_reopens_a_finished_task(sheet):
     assert task_store.has_event(task_id, "REOPENED")
 
 
+def test_the_same_command_again_reopens_a_finished_task(sheet):
+    """DISCOVER, finish, DISCOVER again on the same row must run again."""
+    sheet_tasks.reconcile()
+    task_id = task_for("https://example.com/a")["task_id"]
+    assert task_store.claim("worker")["task_id"] == task_id
+    task_store.complete(task_id, "worker", result="no unseen links")
+    # The worker's final write: outcome recorded, Command cleared.
+    sheet.update(range="'INBOX'!C2:D2", body={"values": [["", "IMPORTED"]]})
+    assert task_id not in sheet_tasks.reconcile()["reopened"]
+
+    sheet.update(range="'INBOX'!C2", body={"values": [["DISCOVER"]]})
+    summary = sheet_tasks.reconcile()
+
+    assert task_id in summary["reopened"]
+    task = task_store.get_task(task_id)
+    assert task["status"] == "QUEUED"
+    assert task["command"] == "DISCOVER"
+
+
+def test_a_leftover_command_does_not_reopen_before_the_final_write(sheet):
+    """Finished locally, but the sheet still shows the run: not a new request."""
+    sheet_tasks.reconcile()
+    task_id = task_for("https://example.com/a")["task_id"]
+    assert task_store.claim("worker")["task_id"] == task_id
+    sheet.update(range="'INBOX'!D2", body={"values": [["DISCOVERING"]]})
+    task_store.complete(task_id, "worker", result="found 4 links")
+
+    summary = sheet_tasks.reconcile()
+
+    assert task_id not in summary["reopened"]
+    assert task_store.get_task(task_id)["status"] == "DONE"
+
+
 def test_cancel_stops_a_queued_task(sheet):
     sheet_tasks.reconcile()
     task_id = task_for("https://example.com/a")["task_id"]
