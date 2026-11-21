@@ -75,7 +75,7 @@ def env(tmp_path, monkeypatch):
 
 
 def scan_worker(env, **overrides):
-    return env.worker(scan_poll=0, scan_timeout=5, **overrides)
+    return env.worker(**{"scan_poll": 0, "scan_timeout": 5, **overrides})
 
 
 def catalogued(creator):
@@ -334,3 +334,54 @@ def test_a_closing_browser_is_not_launched_twice(monkeypatch):
     monkeypatch.setattr(instagram, "_worker_is_alive", lambda state: True)
 
     assert instagram.start_browser_session()["status"] == "closing"
+
+
+# -- review #1: a scan the browser never finishes ----------------------------
+
+
+def test_a_stuck_profile_scan_does_not_hold_up_the_rows_after_it(env, monkeypatch):
+    browser = FakeBrowser(monkeypatch, {})
+    browser.serving = False  # the browser never answers (e.g. logged out)
+    env.task("alice-task", ALICE, "DISCOVER")
+    env.asset("V1")
+    env.task("dl-task", "https://example.com/V1", "DOWNLOAD", content_ids="V1")
+    from test_worker_execution import fake_downloads
+    fake_downloads(monkeypatch)
+
+    w = scan_worker(env, scan_timeout=0)
+    assert w.tick()["executed"] == "alice-task"
+    assert task_store.get_task("alice-task")["status"] == "QUEUED"
+
+    assert w.tick()["executed"] == "dl-task", "the row behind the stuck scan runs"
+    assert task_store.get_task("dl-task")["status"] == "DONE"
+
+
+def test_a_scan_the_browser_never_finishes_fails_after_three_waits(env, monkeypatch):
+    browser = FakeBrowser(monkeypatch, {})
+    browser.serving = False
+    env.task("alice-task", ALICE, "DISCOVER")
+
+    w = scan_worker(env, scan_timeout=0, scan_retry_after=0)
+    for _ in range(3):
+        assert w.tick()["executed"] == "alice-task"
+
+    task = task_store.get_task("alice-task")
+    assert task["status"] == "FAILED"
+    assert "did not finish this scan after 3 waits" in task["error"]
+    assert env.status_of(ALICE) == "FAILED"
+    assert instagram.read_scan_requests() == [], "the abandoned request is withdrawn"
+    assert w.tick()["executed"] is None
+
+
+def test_a_late_result_is_picked_up_even_while_the_scan_is_backed_off(env, monkeypatch):
+    browser = FakeBrowser(monkeypatch, {"alice": media("alice", "A1")})
+    browser.serving = False
+    env.task("alice-task", ALICE, "DISCOVER")
+
+    w = scan_worker(env, scan_timeout=0)  # long back-off by default
+    w.tick()
+    browser.serve_one()  # the browser finishes after the wait gave up
+
+    assert w.tick()["executed"] == "alice-task"
+    assert task_store.get_task("alice-task")["status"] == "DONE"
+    assert catalogued("alice") == ["A1"]

@@ -43,6 +43,10 @@ DEFAULT_POLL = 15.0
 SCAN_TIMEOUT = 300.0
 DELETE_CHECK_INTERVAL = 300.0  # seconds between ALL CONTENT deletion-request reads
 SCAN_POLL = 2.0
+# After a scan wait times out, other rows get a turn for this long before the
+# scan is waited on again; after SCAN_MAX_TIMEOUTS waits it fails (review #1).
+SCAN_RETRY_AFTER = 120.0
+SCAN_MAX_TIMEOUTS = 3
 READY_STATUSES = ("RECEIVED", "QUEUED", "STALLED")
 
 
@@ -158,7 +162,7 @@ class Worker:
     def __init__(self, *, poll_interval=DEFAULT_POLL, dry_run=False, remote_enabled=None,
                  lock_path=LOCK_FILE, heartbeat_path=HEARTBEAT_FILE, logger=None,
                  batch_size=None, catalogue_sync=None, scan_timeout=SCAN_TIMEOUT,
-                 scan_poll=SCAN_POLL):
+                 scan_poll=SCAN_POLL, scan_retry_after=SCAN_RETRY_AFTER):
         self.poll_interval = float(poll_interval)
         self.dry_run = bool(dry_run)
         # None means "follow the configuration": checked on every pass, so
@@ -186,6 +190,9 @@ class Worker:
         self._published = None
         self.scan_timeout = float(scan_timeout)
         self.scan_poll = float(scan_poll)
+        self.scan_retry_after = float(scan_retry_after)
+        # task_id -> monotonic time before which a timed-out scan is skipped.
+        self._scan_backoff = {}
 
     @property
     def remote_enabled(self) -> bool:
@@ -375,8 +382,14 @@ class Worker:
             self.heartbeat(status="PAUSED", reaped=reaped)
             return self.last_summary
 
-        task = task_store.claim(self.worker_id)
+        task = task_store.claim(self.worker_id, exclude=self._backed_off_scans())
         if task is None:
+            # Only scans that are waiting for the browser are left.
+            self.flush_catalogue()
+            self.service_ui_requests()
+            self.publish_status(
+                "IDLE", f"{self.queue_depth} profile scan(s) waiting for the Instagram browser."
+            )
             self.heartbeat(status="IDLE", reaped=reaped)
             return self.last_summary
 
@@ -589,6 +602,32 @@ class Worker:
             self._write(task, "IMPORTED", result, content_ids=content_ids, command="")
             self._mirror_catalogue(content_ids)
 
+    def _backed_off_scans(self):
+        """Timed-out scans to skip this pass, so the rest of the queue moves.
+
+        A scan whose result has landed in the meantime is never skipped.
+        """
+        now = time.monotonic()
+        skip = []
+        for task_id, until in list(self._scan_backoff.items()):
+            if until <= now or instagram.read_scan_result(task_id) is not None:
+                del self._scan_backoff[task_id]
+            else:
+                skip.append(task_id)
+        return skip
+
+    @staticmethod
+    def _scan_timeouts(task_id) -> int:
+        """Scan waits that timed out since this task was last (re)started."""
+        count = 0
+        for event in task_store.events(task_id):
+            name = str(event.get("event") or "")
+            if name == "SCAN_TIMEOUT":
+                count += 1
+            elif name in {"RECEIVED", "REOPENED", "SUPERSEDED", "CANCELLED"}:
+                count = 0
+        return count
+
     @staticmethod
     def _scan_in_flight(task_id) -> bool:
         """This execution of the task asked the browser for a scan.
@@ -685,13 +724,33 @@ class Worker:
                 self.heartbeat(status="RUNNING")
                 time.sleep(self.scan_poll)
             else:
+                timeouts = self._scan_timeouts(task_id) + 1
+                browser = instagram.get_browser_state()
+                hint = (
+                    " Log in to Instagram in the ContentForge browser window."
+                    if str(browser.get("status") or "").lower() == "login_required" else ""
+                )
+                if timeouts >= SCAN_MAX_TIMEOUTS:
+                    task_store.record_event(task_id, "SCAN_TIMEOUT", f"wait {timeouts}, giving up")
+                    instagram.finish_scan_request(task_id)
+                    self._fail_task(
+                        task,
+                        f"The Instagram browser did not finish this scan after {timeouts} "
+                        f"waits.{hint or ' Check the ContentForge browser is open and logged in.'}"
+                        " Then choose DISCOVER again.",
+                    )
+                    return
+                task_store.record_event(task_id, "SCAN_TIMEOUT", f"wait {timeouts}")
                 task_store.release(
                     task_id, self.worker_id,
                     reason="the browser did not finish this scan", event="SCAN_PENDING",
                 )
+                # Let every other row run before this scan is waited on again.
+                self._scan_backoff[task_id] = time.monotonic() + self.scan_retry_after
                 self._write(
                     task, "QUEUED",
-                    "Waiting for the dedicated Instagram browser to finish this scan.",
+                    "Waiting for the dedicated Instagram browser to finish this scan."
+                    + hint,
                     command="DISCOVER",
                 )
                 return
