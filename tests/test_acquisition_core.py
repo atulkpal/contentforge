@@ -155,3 +155,15 @@ def test_arrange_batch_is_sequential(catalogue, monkeypatch):
     assert order == ["B1", "B2"]
     assert progress == [(1, 2), (2, 2)]
     assert len(results) == 2
+
+
+def test_one_youtube_video_under_two_urls_is_catalogued_once(tmp_path, monkeypatch):
+    import database
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "yt.db")
+    database.initialize()
+    base = {"platform": "YouTube", "creator": "Chan", "title": "Clip"}
+    assert database.add_asset({**base, "source_url": "https://www.youtube.com/shorts/AbC123", "extractor_id": "AbC123"})
+    assert not database.add_asset({**base, "source_url": "https://www.youtube.com/watch?v=AbC123", "extractor_id": "AbC123"})
+    assert database.add_asset({**base, "source_url": "https://www.youtube.com/watch?v=abc123", "extractor_id": "abc123"}), \
+        "YouTube IDs differ by case"
+    assert len(database.get_assets()) == 2

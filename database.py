@@ -126,6 +126,15 @@ def add_asset(item):
     if str(platform).lower() == "instagram" and item.get("extractor_id"):
         if find_asset_by_shortcode(platform, item["extractor_id"]):
             return False
+    # The same holds for YouTube: /shorts/ID, watch?v=ID and youtu.be/ID are
+    # one video. Its IDs are case-sensitive, so the match is exact.
+    if str(platform).lower() == "youtube" and str(item.get("extractor_id") or "").strip():
+        with connect() as conn:
+            if conn.execute(
+                "SELECT 1 FROM assets WHERE platform=? AND extractor_id=? LIMIT 1",
+                (platform, str(item["extractor_id"]).strip()),
+            ).fetchone():
+                return False
     requested = str(item.get("requested_creator") or "").strip() or None
     with connect() as conn:
         cur = conn.execute("""
