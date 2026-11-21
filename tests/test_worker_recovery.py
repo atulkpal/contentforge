@@ -171,3 +171,27 @@ def test_the_ui_poller_steps_aside_only_for_a_live_fresh_worker(tmp_path):
     assert not worker.worker_alive(beat)
     write(pid=999_999_99)
     assert not worker.worker_alive(beat), "the PID is gone"
+
+
+def test_a_file_interrupted_by_a_crash_is_downloaded_after_restart(env, monkeypatch):
+    """Review #6: the In Progress file is requeued, not skipped as done."""
+    from test_worker_execution import fake_downloads
+
+    url = "https://example.com/crash"
+    done = env.asset("AAA", status="Downloaded")
+    cut = env.asset("BBB", status="In Progress")  # power cut mid-file
+    env.task("t1", url, "DOWNLOAD", content_ids="AAA, BBB")
+    assert task_store.claim("worker-dead", ttl=3600)
+    calls = fake_downloads(monkeypatch)
+
+    w = env.worker()
+    assert w.start()
+    try:
+        w.tick()
+    finally:
+        w.stop()
+
+    assert calls == ["BBB"]
+    assert task_store.get_task("t1")["status"] == "DONE"
+    assert env.row_of(url)["Result"] == "Downloaded 2/2 successfully"
+    assert done["id"] != cut["id"]

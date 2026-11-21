@@ -102,8 +102,22 @@ def initialize():
             CREATE INDEX IF NOT EXISTS idx_task_events_task
             ON task_events (task_id, id)
         """)
-        # Recover interrupted downloads after an application or PC restart.
-        conn.execute("UPDATE assets SET status='Queued', error='Recovered after interrupted session', updated_at=CURRENT_TIMESTAMP WHERE status='In Progress'")
+
+
+def recover_interrupted_downloads():
+    """Put files a dead worker was downloading back in the queue.
+
+    Only the worker calls this, once at startup while it holds the
+    single-instance lock: then no download can be running. The UI calls
+    ``initialize()`` on every rerun, so the reset must not live there or it
+    would flip the file being downloaded right now back to Queued.
+    """
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE assets SET status='Queued', error='Recovered after interrupted session', "
+            "updated_at=CURRENT_TIMESTAMP WHERE status='In Progress'"
+        )
+        return cur.rowcount
 
 def add_asset(item):
     platform = item.get("platform") or "Unknown"

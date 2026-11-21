@@ -29,7 +29,7 @@ import task_store
 from core import acquisition, worker_requests
 from core.osutil import pid_alive, process_started_at, write_json_atomic  # noqa: F401 - re-exported
 from redact import RedactingFilter
-from database import get_assets, update_asset_status
+from database import get_assets, initialize, recover_interrupted_downloads, update_asset_status
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -216,6 +216,14 @@ class Worker:
             return False
         self.status = "STARTING"
         self.started = True
+        try:
+            initialize()
+            # The lock proves no other worker is downloading (review #6).
+            recovered = recover_interrupted_downloads()
+            if recovered:
+                self.log.warning("requeued %d file(s) left In Progress by a stopped worker", recovered)
+        except Exception:  # noqa: BLE001 - a busy database must not stop startup
+            self.log.exception("could not recover interrupted downloads")
         self.heartbeat()
         self.log.info(
             "worker started pid=%s poll=%.0fs dry_run=%s remote=%s",

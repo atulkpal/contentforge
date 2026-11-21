@@ -129,8 +129,16 @@ def test_existing_rows_are_unchanged(migrated):
     assert digest(conn) == migrated["before_digest"], "the migration must not rewrite existing columns"
 
 
-def test_interrupted_download_is_recovered_once(migrated):
+def test_initialize_leaves_a_live_download_alone(migrated):
+    """The UI runs initialize() on every rerun; it must not touch In Progress."""
     conn = migrated["conn"]
+    assert conn.execute("SELECT status FROM assets WHERE id = 4").fetchone()[0] == "In Progress"
+
+
+def test_interrupted_download_is_recovered_once_by_the_worker(migrated):
+    conn = migrated["conn"]
+    assert database.recover_interrupted_downloads() == 1
+    assert database.recover_interrupted_downloads() == 0
     status, error = conn.execute("SELECT status, error FROM assets WHERE id = 4").fetchone()
     assert status == "Queued"
     assert error == "Recovered after interrupted session"
