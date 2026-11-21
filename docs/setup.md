@@ -111,7 +111,7 @@ it, ContentForge asks you to sign in again.
 | Column | What it is |
 |---|---|
 | A `Source URL` | Paste a link here |
-| C `Command` | `DISCOVER`, `DOWNLOAD`, `CANCEL` or `RETRY` |
+| C `Command` | `DISCOVER`, `DOWNLOAD`, `CANCEL`, `RETRY`, `DELETE` or `FORCE DOWNLOAD` |
 | D `Status`, E `Result`, F `Content IDs` | Filled in by ContentForge |
 | G `Submitted At`, H `Updated At` | Times |
 | I `Task ID` | Filled in by ContentForge. Do not edit it. Clear it to re-issue a row as new. |

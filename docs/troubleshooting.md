@@ -42,7 +42,11 @@ they appear. `logs\worker.log` has the detail behind every sheet status.
 | `FAILED` · "Downloaded X/Y · Z failed" | Some files failed; the rest are kept | Set the row to `RETRY`; it requeues only the failed items |
 | `FAILED` · "scan result expired" | A profile scan finished more than 30 minutes before the worker collected it | `DISCOVER` again |
 | `FAILED` · "Lease expired after repeated attempts" | The same task stalled three times | Check `logs\worker.log` for the error; usually the PC slept or a download hung |
-| `FAILED` · "Unknown command: …" | Column C holds something else | Use the dropdown: `DISCOVER`, `DOWNLOAD`, `CANCEL`, `RETRY` |
+| `FAILED` · "Unknown command: …" | Column C holds something else | Use the dropdown: `DISCOVER`, `DOWNLOAD`, `CANCEL`, `RETRY`, `DELETE`, `FORCE DOWNLOAD` |
+| `MEDIA REMOVED` · "Media removed for N post(s) · … freed · records kept" | `DELETE` worked: the files are gone, the records stay, and those posts are never downloaded again | Nothing; `FORCE DOWNLOAD` on the row gets them back |
+| `FAILED` · "Nothing from this row is in the library yet. Run DISCOVER first." | `DELETE` or `FORCE DOWNLOAD` on a row whose posts were never catalogued | `DISCOVER` the row first |
+| `DOWNLOADED` · "All N item(s) already downloaded (M with media removed; choose FORCE DOWNLOAD to get them again)" | `DOWNLOAD` skips posts whose media you deleted | Choose `FORCE DOWNLOAD` if you want them back |
+| Sheet Action stays `DELETE` / `FORCE DOWNLOAD` in ALL CONTENT or a creator tab | The worker is not running, or it could not read the Sheet | Check **WORKER: ONLINE**; it acts within about 30 seconds and then clears the cell |
 | `Result`: "Duplicate Task ID — clear column I to re-issue" | You copied a row including its Task ID | Clear column I on the copy; it gets its own ID |
 | `Result`: "Task ID appears on more than one row" | The same Task ID is on two live rows | Clear column I on the row you added last |
 | Worker Status cell does not update; `worker.log` says "The INBOX layout is not recognised, so ContentForge will not write to its panels." | The INBOX columns were rearranged by hand | Run `python inbox_layout_migrate.py --check`; restore the layout described in [setup §4.4](setup.md#44-the-inbox) |

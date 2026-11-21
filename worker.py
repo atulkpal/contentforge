@@ -26,7 +26,7 @@ import instagram
 import sheet_tasks
 import sheets_sync
 import task_store
-from core import acquisition, worker_requests
+from core import acquisition, media, ui_tasks, worker_requests
 from core.osutil import pid_alive, process_started_at, write_json_atomic  # noqa: F401 - re-exported
 from redact import RedactingFilter
 from database import get_assets, initialize, recover_interrupted_downloads, update_asset_status
@@ -41,7 +41,8 @@ LOG_FILE = LOGS / "worker.log"
 HEARTBEAT_INTERVAL = 10.0
 DEFAULT_POLL = 15.0
 SCAN_TIMEOUT = 300.0
-DELETE_CHECK_INTERVAL = 300.0  # seconds between ALL CONTENT deletion-request reads
+SETTINGS_REFRESH_INTERVAL = 300.0  # seconds between control/batch-size reads when idle
+SHEET_ACTION_INTERVAL = 30.0  # seconds between reads of the Sheet Action column
 SCAN_POLL = 2.0
 # After a scan wait times out, other rows get a turn for this long before the
 # scan is waited on again; after SCAN_MAX_TIMEOUTS waits it fails (review #1).
@@ -185,7 +186,8 @@ class Worker:
         self.catalogue_sync = catalogue_sync
         self._dirty_content_ids = set()
         self._reclaim_orphans = True
-        self._last_delete_check = -math.inf
+        self._last_settings_refresh = -math.inf
+        self._last_action_check = -math.inf
         self._last_control = None
         self._published = None
         self.scan_timeout = float(scan_timeout)
@@ -352,6 +354,8 @@ class Worker:
                 self.last_error = f"reconcile failed: {exc}"[:2000]
                 self.log.exception("reconcile failed")
 
+        self.service_sheet_actions()
+
         reaped = []
         if not self.dry_run:
             try:
@@ -448,6 +452,12 @@ class Worker:
             return
         if command in {"DOWNLOAD", "RETRY"}:
             self._run_download(task, only_failed=command == "RETRY")
+            return
+        if command == "DELETE":
+            self._run_delete(task)
+            return
+        if command == "FORCE DOWNLOAD":
+            self._run_force_download(task)
             return
         self._fail_task(task, f"Unknown command: {command or '(empty)'}")
 
@@ -553,28 +563,73 @@ class Worker:
             except Exception:  # noqa: BLE001 - retried on the next idle pass
                 self.log.exception("full catalogue sync requested by the UI failed")
 
-        decisions = worker_requests.pending_decisions()
-        if not decisions and time.monotonic() - self._last_delete_check < DELETE_CHECK_INTERVAL:
+        if time.monotonic() - self._last_settings_refresh < SETTINGS_REFRESH_INTERVAL:
+            return
+        self._last_settings_refresh = time.monotonic()
+        self.control()  # keeps global_command in the heartbeat fresh
+        self.batch_size_for_tasks()  # and batch_size, for the UI's Downloads card
+
+    # -- per-post Sheet Actions (ALL CONTENT and creator tabs) ---------------
+
+    def service_sheet_actions(self) -> None:
+        """Act on DELETE / FORCE DOWNLOAD in column S straight away.
+
+        Read every ``SHEET_ACTION_INTERVAL`` seconds, also while a long
+        download is queued; each cell is cleared once its post is handled.
+        """
+        if not self.remote_enabled or self.dry_run:
+            return
+        if time.monotonic() - self._last_action_check < SHEET_ACTION_INTERVAL:
+            return
+        self._last_action_check = time.monotonic()
+        try:
+            entries = sheets_sync.get_sheet_actions()
+        except Exception:  # noqa: BLE001 - retried on the next pass
+            self.log.exception("could not read the Sheet Action column")
+            return
+        if not entries:
             return
         try:
-            self.control()  # keeps global_command in the heartbeat fresh
-            self.batch_size_for_tasks()  # and batch_size, for the UI's Downloads card
-            current = sheets_sync.get_delete_requests()
-            rows = {str(r.get("content_id")): r for r in current}
-            written = []
-            for decision in decisions:
-                # Located by Content ID on a fresh read, never by a remembered row.
-                row = rows.get(str(decision.get("content_id")))
-                if row is not None:
-                    sheets_sync.mark_delete_request(row["row"], decision.get("outcome") or "DELETE CANCELLED")
-                written.append(decision.get("content_id"))
-            worker_requests.finish_decisions(written)
-            if written:
-                current = sheets_sync.get_delete_requests()
-            worker_requests.save_delete_requests(current)
-            self._last_delete_check = time.monotonic()
+            outcome = self.apply_sheet_actions(entries)
+            sheets_sync.clear_sheet_actions(entries)
         except Exception:  # noqa: BLE001
-            self.log.exception("could not check Sheet deletion requests")
+            self.log.exception("could not apply Sheet Actions")
+            return
+        self.log.info("sheet actions: %s", outcome)
+        self.flush_catalogue()
+
+    def apply_sheet_actions(self, entries) -> dict:
+        """Remove media for DELETE posts, queue a download for FORCE DOWNLOAD ones."""
+        assets = get_assets()
+        wanted = {}
+        for entry in entries:
+            wanted.setdefault(str(entry["content_id"]), set()).add(entry["action"])
+        to_delete, to_fetch = [], []
+        for content_id, actions in wanted.items():
+            matched = acquisition.select_assets(assets, [content_id])
+            # The same post can sit in ALL CONTENT and its creator tab; a
+            # FORCE DOWNLOAD anywhere wins over a DELETE.
+            if "FORCE DOWNLOAD" in actions:
+                to_fetch.extend(matched)
+            else:
+                to_delete.extend(matched)
+        removed = media.remove_media_for(to_delete)
+        queued = media.requeue(to_fetch)
+        task_id = None
+        if queued:
+            ids = ui_tasks.content_ids_for([a["id"] for a in queued])
+            task_id = task_store.new_task_id()
+            task_store.create_task(
+                task_id, f"Sheet: force download {len(ids)} item(s)", "DOWNLOAD",
+                content_ids=", ".join(ids), sheet_row=None,
+            )
+            task_store.enqueue(task_id)
+        self._mirror_catalogue(ui_tasks.content_ids_for(
+            [a["id"] for a in to_delete] + [a["id"] for a in to_fetch]))
+        return {
+            "deleted": removed["removed"], "freed": media.human_size(removed["bytes"]),
+            "force_download": len(queued), "download_task": task_id,
+        }
 
     def flush_catalogue(self) -> None:
         """Write the changed creators' tabs and the master tab, if anything changed."""
@@ -835,6 +890,40 @@ class Worker:
             self._write(task, "IMPORTED", result_text, content_ids=content_ids, command="")
             self._mirror_catalogue(content_ids)
 
+    def _row_assets(self, task):
+        return media.assets_for_row(get_assets(), task.get("source_url"), task.get("content_ids"))
+
+    def _run_delete(self, task) -> None:
+        """INBOX DELETE: remove the media of everything this row stands for."""
+        scope = self._row_assets(task)
+        if not scope:
+            self._fail_task(task, "Nothing from this row is in the library yet. Run DISCOVER first.")
+            return
+        summary = media.remove_media_for(scope)
+        result = media.describe_removal(summary)
+        if task_store.complete(task["task_id"], self.worker_id, result=result):
+            self._write(task, "MEDIA REMOVED", result, command="")
+            self._mirror_catalogue(ui_tasks.content_ids_for([a["id"] for a in scope]))
+
+    def _run_force_download(self, task) -> None:
+        """INBOX FORCE DOWNLOAD: requeue removed media for this row, then download."""
+        scope = self._row_assets(task)
+        if not scope:
+            self._fail_task(task, "Nothing from this row is in the library yet. Run DISCOVER first.")
+            return
+        queued = media.requeue(scope)
+        if not queued:
+            result = f"Nothing to download: all {len(scope)} post(s) from this row are on this PC"
+            if task_store.complete(task["task_id"], self.worker_id, result=result):
+                self._write(task, "DOWNLOADED", result, command="")
+            return
+        content_ids = ", ".join(ui_tasks.content_ids_for([a["id"] for a in queued]))
+        if not task_store.set_content_ids(task["task_id"], self.worker_id, content_ids):
+            return
+        self._mirror_catalogue(content_ids)
+        # The rest is an ordinary download; later batches run as DOWNLOAD.
+        self._run_download({**task, "content_ids": content_ids})
+
     def _run_download(self, task, only_failed=False) -> None:
         task_id = task["task_id"]
         content_ids = str(task.get("content_ids") or "")
@@ -861,7 +950,11 @@ class Worker:
             if failed:
                 self._finish_download(task, assets, content_ids)
             else:
+                removed = sum(1 for a in assets if str(a.get("status") or "") == media.MEDIA_REMOVED)
                 result = f"All {len(assets)} item(s) already downloaded"
+                if removed:
+                    result += (f" ({removed} with media removed; choose FORCE DOWNLOAD"
+                               " to get them again)")
                 if task_store.complete(task_id, self.worker_id, result=result):
                     self._write(task, "DOWNLOADED", result, content_ids=content_ids, command="")
             return

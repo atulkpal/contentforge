@@ -19,11 +19,11 @@ st.set_page_config(
 
 from database import (
     initialize, add_asset, get_assets, get_stats,
-    get_queued_assets, get_failed_assets, delete_asset, delete_creator_assets, delete_queued_assets
+    get_queued_assets, get_failed_assets, delete_queued_assets
 )
 import task_store
 import worker as worker_process
-from core import ui_tasks, worker_requests
+from core import media, ui_tasks, worker_requests
 from creator_identity import owner_of, coauthor_names
 from core.library import format_options, instagram_card_summary, media_format
 from core.acquisition import (
@@ -31,7 +31,7 @@ from core.acquisition import (
 )
 from instagram_bridge import start_bridge, read_inbox, clear_inbox
 import config
-from sheets_sync import (CLIENT_FILE, TOKEN_FILE, _content_id, _metadata)
+from sheets_sync import (CLIENT_FILE, TOKEN_FILE)
 
 ROOT = Path(__file__).resolve().parent
 DOWNLOAD_ROOT = ROOT / "downloads"
@@ -322,6 +322,10 @@ def _cached_thumbnail_candidates(media_path_string, creator_dir_string, shortcod
 
 
 def local_thumbnail(asset, meta):
+    if asset.get("status") == media.MEDIA_REMOVED:
+        kept = media.thumbnail_path(asset)
+        if kept.is_file():
+            return str(kept)
     path = Path(asset.get("file_path") or "")
     shortcode = shortcode_from_asset(asset)
     creator_dir = DOWNLOAD_ROOT / (asset.get("platform") or "Unknown") / (asset.get("creator") or "Unknown Creator")
@@ -391,28 +395,6 @@ def instagram_media_bundle(asset):
             kind = "Image"
     media.sort(key=lambda p: p.name.lower())
     return {"kind": kind, "media": media, "expected": expected, "sidecars": sidecars}
-
-
-def remove_local_asset_files(asset):
-    """Delete all downloaded files for a post, safely constrained to downloads/."""
-    raw = asset.get("file_path")
-    if not raw: return
-    try:
-        media = Path(raw).resolve()
-        base = DOWNLOAD_ROOT.resolve()
-        if base not in media.parents: return
-        candidates = {media, media.with_suffix(media.suffix + ".json"), media.with_suffix(".info.json")}
-        if str(asset.get("platform") or "").lower() == "instagram":
-            meta = metadata_for(asset)
-            shortcode = str(meta.get("post_shortcode") or shortcode_from_asset(asset) or "").strip()
-            if shortcode:
-                candidates.update(p for p in media.parent.glob(f"{shortcode}_*") if p.is_file())
-        for candidate in candidates:
-            try:
-                resolved = candidate.resolve()
-                if base in resolved.parents and resolved.is_file(): resolved.unlink()
-            except (OSError, ValueError): pass
-    except (OSError, ValueError): pass
 
 
 def clean_text(value, limit=100):
@@ -661,22 +643,35 @@ elif page == "Library":
     if assets:
         creator_pairs = sorted({((a.get("platform") or "Unknown"), (a.get("creator") or "Unknown Creator")) for a in assets})
         with st.expander(f"CREATOR MANAGEMENT  ·  {len(creator_pairs)} creators", expanded=False):
-            st.caption("Remove a creator and all of their catalogue entries and local media files.")
+            st.caption(
+                "Delete media removes a creator's downloaded files but keeps every record, "
+                "so those posts are never downloaded again. Force download gets them back."
+            )
             for creator_platform, creator_name in creator_pairs:
                 creator_rows = [a for a in assets if (a.get("platform") or "Unknown") == creator_platform and (a.get("creator") or "Unknown Creator") == creator_name]
+                on_disk = sum(1 for a in creator_rows if a.get("status") == "Downloaded")
+                removed = sum(1 for a in creator_rows if a.get("status") == media.MEDIA_REMOVED)
+                key = f"{creator_platform}_{creator_name}"
                 with st.container(border=True):
-                    c1, c2, c3 = st.columns([2, 1, 1])
-                    c1.markdown(f"**{creator_name}**  \\n<small>{creator_platform} · {len(creator_rows)} assets</small>", unsafe_allow_html=True)
-                    confirm_key = f"confirm_delete_creator_{creator_platform}_{creator_name}"
-                    confirm = c2.checkbox("Confirm", key=confirm_key)
-                    if c3.button("Delete creator", key=f"delete_creator_{creator_platform}_{creator_name}", disabled=not confirm, use_container_width=True):
-                        for row in creator_rows:
-                            remove_local_asset_files(row)
-                        deleted_rows = delete_creator_assets(creator_platform, creator_name)
-                        for deleted_item in deleted_rows:
-                            remove_local_asset_files(deleted_item)
+                    c1, c2, c3, c4 = st.columns([2, 1, 1, 1])
+                    c1.markdown(
+                        f"**{creator_name}**  \\n<small>{creator_platform} · {len(creator_rows)} posts · "
+                        f"{on_disk} on this PC · {removed} media removed</small>",
+                        unsafe_allow_html=True,
+                    )
+                    confirm = c2.checkbox("Confirm", key=f"confirm_delete_creator_{key}")
+                    if c3.button("Delete media", key=f"delete_creator_{key}", disabled=not confirm or not on_disk,
+                                 use_container_width=True, help="Removes the files, keeps the records."):
+                        summary = media.remove_media_for(creator_rows)
                         sync_sheets_if_connected()
-                        st.session_state["contentforge_delete_notice"] = f"Deleted {len(deleted_rows)} item(s) for {creator_name}."
+                        st.session_state["contentforge_delete_notice"] = f"{creator_name}: {media.describe_removal(summary)}."
+                        st.rerun()
+                    if c4.button("Force download", key=f"force_creator_{key}", disabled=not removed,
+                                 use_container_width=True, help="Downloads this creator's removed media again."):
+                        queued = media.requeue([a for a in creator_rows if a.get("status") == media.MEDIA_REMOVED])
+                        ui_tasks.enqueue_download([a["id"] for a in queued])
+                        sync_sheets_if_connected()
+                        st.session_state["contentforge_delete_notice"] = f"{creator_name}: {len(queued)} post(s) queued to download again."
                         st.rerun()
 
     if not assets:
@@ -758,7 +753,7 @@ elif page == "Library":
                             st.markdown('<div class="asset-card" style="height:150px;display:grid;place-items:center;background:#DCE4FF;">NO PREVIEW</div>', unsafe_allow_html=True)
                         title = clean_text(meta.get("description") or asset.get("title") or "Untitled", 95)
                         status_value = asset.get("status") or "Queued"
-                        status_class = "pill-ok" if status_value == "Downloaded" else ("pill-bad" if status_value == "Failed" else "pill-warn")
+                        status_class = "pill-ok" if status_value == "Downloaded" else ("pill-bad" if status_value == "Failed" else ("" if status_value == media.MEDIA_REMOVED else "pill-warn"))
                         media_kind = media_format(asset, meta)
                         if str(asset.get("platform") or "").lower() == "instagram":
                             _, expected_count = instagram_card_summary(asset, meta)
@@ -777,14 +772,25 @@ elif page == "Library":
                             tags = [str(tags)]
                         if tags:
                             st.caption(" · ".join(str(t) for t in tags[:3]))
-                        delete_confirm_key = f"card_delete_confirm_{asset['id']}"
-                        card_delete_confirm = st.checkbox("Confirm delete", key=delete_confirm_key, help="Deletes this original post and all associated downloaded carousel slides and sidecars.")
-                        if st.button("Delete post + all media", key=f"card_delete_button_{asset['id']}", disabled=not card_delete_confirm, use_container_width=True):
-                            remove_local_asset_files(asset)
-                            delete_asset(asset["id"])
-                            sync_sheets_if_connected()
-                            st.session_state["contentforge_delete_notice"] = f"Deleted '{asset.get('title') or 'post'}' and its associated media from the library."
-                            st.rerun()
+                        if status_value == media.MEDIA_REMOVED:
+                            st.caption("Media removed · record kept")
+                            if st.button("Force download", key=f"card_force_{asset['id']}", use_container_width=True,
+                                         help="Download this post again."):
+                                ui_tasks.enqueue_download([a["id"] for a in media.requeue([asset])])
+                                sync_sheets_if_connected()
+                                st.session_state["contentforge_delete_notice"] = f"'{asset.get('title') or 'post'}' is queued to download again."
+                                st.rerun()
+                        elif media.can_remove(asset):
+                            delete_confirm_key = f"card_delete_confirm_{asset['id']}"
+                            card_delete_confirm = st.checkbox("Confirm delete", key=delete_confirm_key, help="Removes this post's media files (all carousel slides). The record, caption, likes and date stay, so it is never downloaded again.")
+                            if st.button("Delete media", key=f"card_delete_button_{asset['id']}", disabled=not card_delete_confirm, use_container_width=True):
+                                outcome = media.remove_media(asset)
+                                sync_sheets_if_connected()
+                                st.session_state["contentforge_delete_notice"] = (
+                                    f"Removed the media of '{asset.get('title') or 'post'}' "
+                                    f"({media.human_size(outcome['bytes'])} freed); the record is kept."
+                                )
+                                st.rerun()
 
                         detail_key = f"library_details_open_{asset['id']}"
                         if st.button("HIDE DETAILS" if st.session_state.get(detail_key) else "DETAILS + SOURCE", key=f"library_details_toggle_{asset['id']}", use_container_width=True):
@@ -1008,42 +1014,13 @@ elif page == "Settings":
 
     beat = read_heartbeat()
     if TOKEN_FILE.exists():
-        st.markdown("### SHEET → LOCAL DELETION REQUESTS")
-        st.caption("In ALL CONTENT, set Sheet Action to DELETE REQUESTED. The worker checks every 5 minutes; you confirm each deletion here.")
-        listing = worker_requests.delete_requests()
-        checked = listing.get("checked_at")
+        st.markdown("### DELETE FROM THE SHEET")
         st.caption(
-            f"Last checked {time.strftime('%Y-%m-%d %H:%M', time.localtime(float(checked)))}"
-            if checked else "Not checked yet: the worker reads the Sheet once it is running."
+            "Delete keeps the record and removes only the media, so a post is never downloaded again. "
+            "Per post: choose DELETE or FORCE DOWNLOAD in Sheet Action (column S) of ALL CONTENT or a creator's tab. "
+            "Everything from one source: choose DELETE or FORCE DOWNLOAD as the INBOX Command. "
+            "The worker acts within about 30 seconds and clears the cell."
         )
-        if checked and not listing["requests"]:
-            st.caption("No pending deletion requests.")
-        local_by_content_id = {str(_content_id(a, _metadata(a))): a for a in get_assets()} if listing["requests"] else {}
-        for request in listing["requests"]:
-            content_id = str(request["content_id"])
-            match = local_by_content_id.get(content_id)
-            key = f"sheet_delete_{content_id}"
-            if not match:
-                st.warning(f"{content_id} is not present in the local catalogue.")
-                if st.button("Clear stale request", key=f"clear_{key}"):
-                    worker_requests.decide_delete(content_id, "NOT FOUND LOCALLY")
-                    st.rerun()
-                continue
-            with st.container(border=True):
-                st.write(f"**{request['title']}** · {request['creator']} · {content_id}")
-                st.caption(request.get("url", ""))
-                confirm_sheet_delete = st.checkbox("I confirm deletion of this catalogue entry and its local media", key=f"confirm_{key}")
-                cdel, ckeep = st.columns(2)
-                if cdel.button("Confirm delete", key=f"do_{key}", disabled=not confirm_sheet_delete, type="primary"):
-                    remove_local_asset_files(match)
-                    delete_asset(match["id"])
-                    worker_requests.decide_delete(content_id, "CONFIRMED DELETED")
-                    sync_sheets_if_connected()
-                    st.success("Local record and media deleted; the worker updates the Sheet.")
-                    st.rerun()
-                if ckeep.button("Cancel request", key=f"cancel_{key}"):
-                    worker_requests.decide_delete(content_id, "DELETE CANCELLED")
-                    st.rerun()
     st.caption("First place your downloaded OAuth JSON at data/google_oauth_client.json. The authorization token stays locally in data/google_token.json. Neither file should be committed to GitHub.")
     if TOKEN_FILE.exists():
         st.markdown("### REMOTE SETTINGS · GOOGLE SHEETS")

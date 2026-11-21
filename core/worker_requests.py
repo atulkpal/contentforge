@@ -14,8 +14,6 @@ from core.osutil import write_json_atomic
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 FULL_SYNC_REQUEST = DATA / "catalogue_sync_request.json"
-DELETE_REQUESTS = DATA / "sheet_delete_requests.json"
-DELETE_DECISIONS = DATA / "sheet_delete_decisions.json"
 
 
 def _read(path, default):
@@ -50,45 +48,5 @@ def clear_full_sync(handled_at) -> None:
     if float(current.get("requested_at") or 0) <= float(handled_at):
         try:
             FULL_SYNC_REQUEST.unlink()
-        except FileNotFoundError:
-            pass
-
-
-# -- Sheet deletion requests ------------------------------------------------------
-
-def save_delete_requests(requests) -> None:
-    """Worker side: the DELETE REQUESTED rows it last read from ALL CONTENT."""
-    _write(DELETE_REQUESTS, {"checked_at": time.time(), "requests": list(requests)})
-
-
-def delete_requests() -> dict:
-    """UI side: ``{"checked_at": epoch|None, "requests": [...]}``, minus decided ones."""
-    payload = _read(DELETE_REQUESTS, {})
-    decided = {str(d.get("content_id")) for d in pending_decisions()}
-    requests = [r for r in payload.get("requests") or [] if str(r.get("content_id")) not in decided]
-    return {"checked_at": payload.get("checked_at"), "requests": requests}
-
-
-def decide_delete(content_id, outcome) -> None:
-    """UI side: queue the Sheet Action text the worker should write for this row."""
-    decisions = [d for d in pending_decisions() if str(d.get("content_id")) != str(content_id)]
-    decisions.append({"content_id": str(content_id), "outcome": str(outcome), "decided_at": time.time()})
-    _write(DELETE_DECISIONS, decisions)
-
-
-def pending_decisions() -> list[dict]:
-    payload = _read(DELETE_DECISIONS, [])
-    return payload if isinstance(payload, list) else []
-
-
-def finish_decisions(content_ids) -> None:
-    """Worker side: drop decisions it has written to the Sheet."""
-    done = {str(value) for value in content_ids}
-    remaining = [d for d in pending_decisions() if str(d.get("content_id")) not in done]
-    if remaining:
-        _write(DELETE_DECISIONS, remaining)
-    else:
-        try:
-            DELETE_DECISIONS.unlink()
         except FileNotFoundError:
             pass

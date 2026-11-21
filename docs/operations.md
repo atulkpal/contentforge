@@ -30,6 +30,8 @@ Each pass claims at most one task and runs it to a stopping point:
 | `DISCOVER` (Instagram profile URL) | Queues `data/scan_requests/<task_id>.json` for the dedicated Chrome, waits for `data/scan_results/<task_id>.json`, imports up to *Batch Size* new links owned by the requested creator, writes `IMPORTED`. Run DISCOVER again for the next batch |
 | `DOWNLOAD` | Downloads one batch of queued items, then releases the task for the next pass and shows `DOWNLOADING` with the remaining count |
 | `RETRY` | Requeues only this task's failed items, then downloads them |
+| `DELETE` | Removes the media of every post the row stands for (a profile or channel: all of that creator's posts); records, sidecars and thumbnails stay; status `MEDIA REMOVED` |
+| `FORCE DOWNLOAD` | Puts the row's media-removed posts back in the queue and downloads them; later batches run as `DOWNLOAD` |
 | `CANCEL` | Checked between files; finished files stay, remaining items stay `Queued` |
 
 `PAUSE` and `STOP` in the control panel are also honoured between files: the
@@ -195,8 +197,8 @@ The UI never downloads, discovers or calls Google. It queues work and shows it:
 | Downloads → Download selected / Retry all failed | A `DOWNLOAD` / `RETRY` task is queued; the worker runs it in batches. Close the tab any time. |
 | Add content → Discover YouTube content | A `DISCOVER` task with your "maximum items" limit |
 | Overview → System panel | Worker online/offline (from its heartbeat and PID), state, queue, last error; Start / Stop / Restart |
-| Delete in the Library or queue | Done locally at once; the worker mirrors the Sheet when idle (`data/catalogue_sync_request.json`) |
-| Settings → Sheet deletion requests | The worker reads `DELETE REQUESTED` rows every 5 minutes into `data/sheet_delete_requests.json`; your confirm/cancel is queued in `data/sheet_delete_decisions.json` and written to the row it finds by Content ID |
+| Delete media / Force download in the Library | Done locally at once; the worker mirrors the Sheet when idle (`data/catalogue_sync_request.json`) |
+| Sheet Action `DELETE` / `FORCE DOWNLOAD` (ALL CONTENT or a creator tab) | The worker reads column S of every catalogue tab about every 30 seconds, acts at once, and clears each cell it handled (only if the row still holds the same Content ID). A `FORCE DOWNLOAD` becomes a local download task. The old value `DELETE REQUESTED` is treated as `DELETE` |
 | Settings → Connect Google account | The only Google call the UI makes: the first sign-in, shown only when there is no token |
 
 Tasks started in the UI have no Sheet row; their progress is stored on the task

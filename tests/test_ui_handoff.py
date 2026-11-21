@@ -17,8 +17,6 @@ from test_worker_execution import Env, fake_downloads
 def env(tmp_path, monkeypatch):
     for name, value in (
         ("FULL_SYNC_REQUEST", tmp_path / "sync.json"),
-        ("DELETE_REQUESTS", tmp_path / "deletes.json"),
-        ("DELETE_DECISIONS", tmp_path / "decisions.json"),
     ):
         monkeypatch.setattr(worker_requests, name, value)
     return Env(tmp_path, monkeypatch)
@@ -27,6 +25,7 @@ def env(tmp_path, monkeypatch):
 def remote_worker(env, monkeypatch, **overrides):
     monkeypatch.setattr("sheet_tasks.reconcile", lambda dry_run=False: {})
     monkeypatch.setattr(sheets_sync, "set_control_status", lambda *a, **k: None)
+    monkeypatch.setattr(sheets_sync, "get_sheet_actions", lambda: [])
     w = env.worker(remote_enabled=True, **overrides)
     monkeypatch.setattr(w, "control", lambda: "RUN")
     return w
@@ -110,7 +109,7 @@ def test_recent_tasks_are_newest_first(env):
 def test_a_full_sync_request_is_served_once_when_idle(env, monkeypatch):
     synced = []
     w = remote_worker(env, monkeypatch, catalogue_sync=lambda assets, **kw: synced.append(kw))
-    monkeypatch.setattr(sheets_sync, "get_delete_requests", lambda: [])
+    monkeypatch.setattr(sheets_sync, "get_sheet_actions", lambda: [])
 
     worker_requests.request_full_sync("test")
     w.tick()
@@ -120,39 +119,10 @@ def test_a_full_sync_request_is_served_once_when_idle(env, monkeypatch):
     assert worker_requests.full_sync_requested() is None
 
 
-def test_delete_decisions_are_written_by_content_id_on_a_fresh_read(env, monkeypatch):
-    sheet = [
-        {"row": 7, "content_id": "KEEP", "title": "a", "creator": "c", "url": "u"},
-        {"row": 9, "content_id": "GONE", "title": "b", "creator": "c", "url": "u"},
-    ]
-    marked = []
-
-    def mark(row, status):
-        marked.append((row, status))
-        sheet[:] = [r for r in sheet if r["row"] != row]
-
-    monkeypatch.setattr(sheets_sync, "get_delete_requests", lambda: list(sheet))
-    monkeypatch.setattr(sheets_sync, "mark_delete_request", mark)
-    w = remote_worker(env, monkeypatch, catalogue_sync=lambda assets, **kw: None)
-
-    w.tick()  # first idle pass reads the Sheet for the UI
-    assert [r["content_id"] for r in worker_requests.delete_requests()["requests"]] == ["KEEP", "GONE"]
-
-    # The row moved between the UI's view and the worker's write.
-    sheet[1]["row"] = 4
-    worker_requests.decide_delete("GONE", "CONFIRMED DELETED")
-    assert [r["content_id"] for r in worker_requests.delete_requests()["requests"]] == ["KEEP"]
-    w.tick()
-
-    assert marked == [(4, "CONFIRMED DELETED")], "written to where the row is now, not where it was"
-    assert worker_requests.pending_decisions() == []
-    assert [r["content_id"] for r in worker_requests.delete_requests()["requests"]] == ["KEEP"]
-
-
 def test_the_heartbeat_carries_the_settings_the_ui_shows(env, monkeypatch):
     import json
 
-    monkeypatch.setattr(sheets_sync, "get_delete_requests", lambda: [])
+    monkeypatch.setattr(sheets_sync, "get_sheet_actions", lambda: [])
     monkeypatch.setattr(sheets_sync, "get_settings", lambda: {"batch_size": 25})
     monkeypatch.setattr(sheets_sync, "get_control", lambda: {"Global Command": "PAUSE"})
     monkeypatch.setattr("sheet_tasks.reconcile", lambda dry_run=False: {})

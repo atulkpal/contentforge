@@ -57,7 +57,7 @@ ContentForge is a single-user, local-first acquisition and catalogue tool. It fa
 data/contentforge.db                   assets, inbox_tasks, task_events (WAL)
 data/worker.lock, worker_heartbeat.json  single instance and liveness
 data/scan_requests/, scan_results/      one file per profile scan, named by task
-data/catalogue_sync_request.json, sheet_delete_*.json   UI → worker hand-off
+data/catalogue_sync_request.json   UI → worker hand-off
 data/instagram_browser_profile/         dedicated Chrome profile
 data/instagram_session_cookies.txt      Netscape cookie file
 data/instagram_profile_progress.json    per-profile emitted links

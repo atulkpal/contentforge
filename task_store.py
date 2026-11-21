@@ -284,6 +284,16 @@ def set_sheet_row(task_id, row) -> bool:
         return cur.rowcount == 1
 
 
+def set_content_ids(task_id, lease_id, content_ids) -> bool:
+    """The running task's Content IDs (FORCE DOWNLOAD fills them in itself)."""
+    with _tx() as conn:
+        cur = conn.execute("""
+            UPDATE inbox_tasks SET content_ids=?, updated_at=CURRENT_TIMESTAMP
+             WHERE task_id=? AND lease_id=? AND status='RUNNING'
+        """, (str(content_ids or ""), task_id, lease_id))
+        return cur.rowcount == 1
+
+
 def set_command(task_id, command) -> bool:
     """Change the command of a task that has not started yet."""
     with _tx() as conn:

@@ -91,8 +91,26 @@ Inbox commands:
 | `DOWNLOAD` | Download queued items for that row, up to the batch size. |
 | `CANCEL` | Stop that row between files. Completed files are kept. |
 | `RETRY` | Requeue only the failed items for that row. |
+| `DELETE` | Remove the media of everything from that row; the records stay, so it is never downloaded again. |
+| `FORCE DOWNLOAD` | Download that row's removed media again. |
 
 Global `RUN` / `PAUSE` / `STOP` and the batch size live in the panels to the right of the inbox.
+
+**Delete keeps the record.** Deleting removes a post's media (videos, images,
+every carousel slide) but keeps its catalogue row, its `.json` sidecars and a
+small thumbnail, and its status becomes `Media removed`. The post is then
+never downloaded again: DISCOVER counts it as already catalogued and DOWNLOAD
+skips it. `FORCE DOWNLOAD` brings it back. The same rule applies everywhere:
+
+| Where | Delete | Get it back |
+|---|---|---|
+| INBOX Command | `DELETE`: everything from that row (a profile or channel row means all of that creator's posts; a single-post link means that post) | `FORCE DOWNLOAD` |
+| Sheet Action (column S) in ALL CONTENT or a creator tab | `DELETE` for that post | `FORCE DOWNLOAD` |
+| Library card / Creator management | **Delete media** | **Force download** |
+
+Sheet deletes happen straight away (the worker reads column S about every
+30 seconds and clears the cell once done). Posts that were never downloaded
+are left as they were.
 
 ## Storage
 

@@ -36,6 +36,7 @@ INBOX_TAB = "INBOX"
 CONTROL_TAB = "CONTROL"
 SETTINGS_TAB = "SETTINGS"
 HELP_COL = "N"
+INBOX_COMMANDS = ["DISCOVER", "DOWNLOAD", "CANCEL", "RETRY", "DELETE", "FORCE DOWNLOAD"]
 INBOX_HEADERS = ["Source URL", "Platform", "Command", "Status", "Result", "Content IDs", "Submitted At", "Updated At"]
 CONTROL_HEADERS = ["Setting", "Value", "Updated At"]
 SETTINGS_DEFAULTS = {"Batch Size": "10"}
@@ -480,6 +481,7 @@ def _ensure_remote_panels(service):
         ["2. Choose DISCOVER in column C. Profile URLs are collected by the local Chrome worker."],
         ["3. When discovery finishes, choose DOWNLOAD in column C to download on this PC."],
         ["4. CANCEL stops pending items for that source; RETRY requeues failed items."],
+        ["5. DELETE removes the media of everything from that row but keeps the records, so it is never downloaded again; FORCE DOWNLOAD gets it back. Per post: Sheet Action in ALL CONTENT or a creator tab."],
         ["Global Command: RUN permits work; PAUSE waits safely; STOP halts between files."],
         ["Batch Size controls the maximum number downloaded per pass (1–50)."],
         ["The PC and ContentForge must remain running. Instagram access must remain authorised."],
@@ -495,7 +497,7 @@ def _ensure_remote_panels(service):
         header_fmt = {"userEnteredFormat": {"backgroundColor": {"red": 0.12, "green": 0.1, "blue": 0.1}, "textFormat": {"foregroundColor": {"red": 1, "green": 1, "blue": 1}, "bold": True}}}
         requests = [
             {"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": 1000, "startColumnIndex": 2, "endColumnIndex": 3},
-             "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in ["DISCOVER", "DOWNLOAD", "CANCEL", "RETRY"]]}, "strict": True, "showCustomUi": True}}},
+             "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in INBOX_COMMANDS]}, "strict": True, "showCustomUi": True}}},
             {"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": 2, "startColumnIndex": value_col, "endColumnIndex": value_col + 1},
              "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": str(v)} for v in [5, 10, 15, 20, 25, 50]]}, "strict": True, "showCustomUi": True}}},
             {"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 4, "endRowIndex": 5, "startColumnIndex": value_col, "endColumnIndex": value_col + 1},
@@ -764,20 +766,104 @@ def get_settings():
     return {"batch_size":batch,"poll_interval":30,"max_concurrent":1}
 
 
-def get_delete_requests():
-    _service()
-    values = _cached_values(f"'{MASTER_TAB}'!A:S", ttl=5)
+# Per-post commands in the Sheet Action column (S) of ALL CONTENT and every
+# creator tab. The worker acts on them straight away and clears the cell.
+SHEET_ACTIONS = ("DELETE", "FORCE DOWNLOAD")
+SHEET_ACTION_ALIASES = {"DELETE REQUESTED": "DELETE"}  # the old two-step value
+ACTION_COL = HEADERS.index("Sheet Action")
+_ACTION_DROPDOWNS = set()
+
+
+def _catalogue_titles(tabs):
+    return [t for t in tabs if t not in {INBOX_TAB, CONTROL_TAB, SETTINGS_TAB}]
+
+
+def _ensure_action_dropdowns(service, tabs, titles):
+    """A DELETE / FORCE DOWNLOAD dropdown on column S, once per tab per run."""
     requests = []
-    for i, row in enumerate(values[1:], start=2):
-        if len(row) > 18 and str(row[18]).strip().upper() == "DELETE REQUESTED":
-            requests.append({"row": i, "content_id": row[0], "title": row[5] if len(row)>5 else "Untitled", "creator": row[2] if len(row)>2 else "", "url": row[4] if len(row)>4 else ""})
-    return requests
+    for title in titles:
+        if title in _ACTION_DROPDOWNS or title not in tabs:
+            continue
+        requests.append({"setDataValidation": {
+            "range": {"sheetId": tabs[title], "startRowIndex": 1,
+                      "startColumnIndex": ACTION_COL, "endColumnIndex": ACTION_COL + 1},
+            "rule": {"condition": {"type": "ONE_OF_LIST",
+                                   "values": [{"userEnteredValue": v} for v in SHEET_ACTIONS]},
+                     "strict": True, "showCustomUi": True}}})
+    if requests:
+        _execute_with_backoff(service.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id(), body={"requests": requests}))
+    _ACTION_DROPDOWNS.update(titles)
 
 
-def mark_delete_request(row_number, status="DELETE CANCELLED"):
+def get_sheet_actions():
+    """Every post whose Sheet Action says DELETE or FORCE DOWNLOAD.
+
+    One read of column S across ALL CONTENT and the creator tabs (only tabs
+    whose S1 is the catalogue header), then column A of the tabs that have
+    something to do. Returns ``[{"tab", "row", "content_id", "action"}]``.
+    """
     service = _service()
-    _execute_with_backoff(service.spreadsheets().values().update(spreadsheetId=spreadsheet_id(), range=f"'{MASTER_TAB}'!S{row_number}", valueInputOption="RAW", body={"values": [[status]]}))
-    _invalidate_reads(f"'{MASTER_TAB}'!A:S")
+    tabs = _sheet_map(service)
+    titles = _catalogue_titles(tabs)
+    if not titles:
+        return []
+    got = _execute_with_backoff(service.spreadsheets().values().batchGet(
+        spreadsheetId=spreadsheet_id(), ranges=[f"'{t}'!S1:S" for t in titles]))
+    ours, pending = [], {}
+    for title, value_range in zip(titles, got.get("valueRanges", []), strict=False):
+        values = value_range.get("values") or []
+        if not values or not values[0] or values[0][0] != "Sheet Action":
+            continue
+        ours.append(title)
+        for row_number, cells in enumerate(values[1:], start=2):
+            raw = str(cells[0] if cells else "").strip().upper()
+            action = SHEET_ACTION_ALIASES.get(raw, raw)
+            if action in SHEET_ACTIONS:
+                pending.setdefault(title, []).append((row_number, action))
+    _ensure_action_dropdowns(service, tabs, ours)
+    if not pending:
+        return []
+    with_ids = list(pending)
+    ids = _execute_with_backoff(service.spreadsheets().values().batchGet(
+        spreadsheetId=spreadsheet_id(), ranges=[f"'{t}'!A1:A" for t in with_ids]))
+    found = []
+    for title, value_range in zip(with_ids, ids.get("valueRanges", []), strict=False):
+        column = value_range.get("values") or []
+        for row_number, action in pending[title]:
+            cells = column[row_number - 1] if row_number - 1 < len(column) else []
+            content_id = str(cells[0] if cells else "").strip()
+            if content_id:
+                found.append({"tab": title, "row": row_number,
+                              "content_id": content_id, "action": action})
+    return found
+
+
+def clear_sheet_actions(entries):
+    """Blank the Sheet Action cells the worker has acted on.
+
+    Each cell is cleared only if its row still holds the same Content ID on a
+    fresh read, so a sort in between never clears another post's command.
+    """
+    entries = list(entries or [])
+    if not entries:
+        return 0
+    service = _service()
+    titles = sorted({e["tab"] for e in entries})
+    got = _execute_with_backoff(service.spreadsheets().values().batchGet(
+        spreadsheetId=spreadsheet_id(), ranges=[f"'{t}'!A1:A" for t in titles]))
+    columns = {t: (vr.get("values") or []) for t, vr in zip(titles, got.get("valueRanges", []), strict=False)}
+    data = []
+    for entry in entries:
+        column = columns.get(entry["tab"], [])
+        index = int(entry["row"]) - 1
+        cells = column[index] if index < len(column) else []
+        if str(cells[0] if cells else "").strip() == str(entry["content_id"]):
+            data.append({"range": f"'{entry['tab']}'!S{int(entry['row'])}", "values": [[""]]})
+    if data:
+        _execute_with_backoff(service.spreadsheets().values().batchUpdate(
+            spreadsheetId=spreadsheet_id(), body={"valueInputOption": "RAW", "data": data}))
+    return len(data)
 
 
 def _contentforge_tabs(service, titles):

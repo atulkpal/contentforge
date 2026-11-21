@@ -114,8 +114,19 @@ class FakeSheets:
                 data[col] = ""
         return _Request({})
 
+    def batchGet(self, spreadsheetId=None, ranges=None):  # noqa: A002
+        self.calls.append(("batchGet", tuple(ranges or ()), None))
+        return _Request({"valueRanges": [
+            {"range": r, "values": self.read_range(r)} for r in (ranges or [])
+        ]})
+
     def batchUpdate(self, spreadsheetId=None, body=None):  # noqa: A002
         self.calls.append(("batchUpdate", None, body))
+        # values().batchUpdate carries "data"; spreadsheets().batchUpdate
+        # (formatting, validation, tabs) carries "requests" and is recorded only.
+        for item in (body or {}).get("data") or []:
+            self.update(range=item["range"], body={"values": item["values"]})
+            self.calls.pop()
         return _Request({"replies": []})
 
     # -- parsing ------------------------------------------------------------

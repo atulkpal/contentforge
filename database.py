@@ -49,6 +49,10 @@ def initialize():
         # exactly as before.
         if "requested_creator" not in columns:
             conn.execute("ALTER TABLE assets ADD COLUMN requested_creator TEXT")
+        # Set when Delete removed the media but kept the record (status
+        # 'Media removed'); cleared by FORCE DOWNLOAD.
+        if "media_removed_at" not in columns:
+            conn.execute("ALTER TABLE assets ADD COLUMN media_removed_at TEXT")
         # Duplicate lookup by shortcode (contract §10.4). An expression index
         # avoids adding a column or rewriting any row.
         conn.execute("""
@@ -199,6 +203,31 @@ def get_failed_assets():
             "SELECT * FROM assets WHERE status='Failed' ORDER BY id"
         ).fetchall()]
 
+def mark_media_removed(asset_id):
+    """The post's media files are gone; its record stays (core/media.py)."""
+    with connect() as conn:
+        conn.execute("""
+            UPDATE assets SET status='Media removed', media_removed_at=CURRENT_TIMESTAMP,
+                   error=NULL, updated_at=CURRENT_TIMESTAMP
+             WHERE id=?
+        """, (int(asset_id),))
+
+
+def requeue_assets(asset_ids):
+    """FORCE DOWNLOAD / RETRY: media-removed or failed posts back to Queued."""
+    ids = [int(value) for value in asset_ids]
+    if not ids:
+        return 0
+    placeholders = ",".join("?" for _ in ids)
+    with connect() as conn:
+        cur = conn.execute(f"""
+            UPDATE assets SET status='Queued', media_removed_at=NULL, error=NULL,
+                   updated_at=CURRENT_TIMESTAMP
+             WHERE id IN ({placeholders}) AND status IN ('Media removed', 'Failed')
+        """, ids)
+        return cur.rowcount
+
+
 def update_asset_status(asset_id, status, file_path=None, error=None):
     with connect() as conn:
         conn.execute("""
@@ -212,7 +241,8 @@ def get_stats():
             SELECT COUNT(*) AS total,
             SUM(CASE WHEN status='Queued' THEN 1 ELSE 0 END) AS queued,
             SUM(CASE WHEN status='Downloaded' THEN 1 ELSE 0 END) AS downloaded,
-            SUM(CASE WHEN status='Failed' THEN 1 ELSE 0 END) AS failed
+            SUM(CASE WHEN status='Failed' THEN 1 ELSE 0 END) AS failed,
+            SUM(CASE WHEN status='Media removed' THEN 1 ELSE 0 END) AS media_removed
             FROM assets
         """).fetchone()
         return {k: (row[k] or 0) for k in row.keys()}
