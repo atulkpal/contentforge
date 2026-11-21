@@ -698,11 +698,15 @@ def set_inbox_result(row_number, result, task_id):
         lambda cells: cells[8].strip() == task_id) in {WRITTEN, UNCHANGED}
 
 
-def write_task_row(task_id, status, result, content_ids, command=None):
+def write_task_row(task_id, status, result, content_ids, command=None, expect_command=None):
     """Status write for the row that owns ``task_id`` (the lowest row carrying it).
 
     Writes C:H (with a command) or D:H. ``Submitted At`` is preserved; a row
     that already shows these values is not rewritten.
+
+    With ``expect_command`` (the command the running task was started with),
+    a Command cell that now holds something else was typed by the user during
+    the run, so it is kept rather than overwritten (review #5).
     """
     task_id = str(task_id)
 
@@ -715,10 +719,15 @@ def write_task_row(task_id, status, result, content_ids, command=None):
         new = [cells[3] if status is None else str(status),
                cells[4] if result is None else str(result),
                cells[5] if content_ids is None else str(content_ids)]
-        if new == cells[3:6] and (command is None or cells[2] == str(command)):
+        wanted = command
+        if command is not None and expect_command is not None:
+            typed = str(cells[2] or "").strip().upper()
+            if typed and typed not in {str(expect_command).strip().upper(), str(command).strip().upper()}:
+                wanted = cells[2]
+        if new == cells[3:6] and (wanted is None or cells[2] == str(wanted)):
             return None
         tail = new + [cells[6] or _now_iso(), _now_iso()]
-        return ([str(command)] + tail) if command is not None else tail
+        return ([str(wanted)] + tail) if wanted is not None else tail
 
     return guarded_inbox_write(locate, build, 2 if command is not None else 3,
                                lambda cells: cells[8].strip() == task_id)

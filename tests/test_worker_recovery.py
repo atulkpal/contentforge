@@ -25,9 +25,10 @@ def sheet_log(monkeypatch):
     log = []
     original = sheet_tasks.write_status
 
-    def spy(task_id, status=None, result=None, content_ids=None, command=None):
+    def spy(task_id, status=None, result=None, content_ids=None, command=None, **kwargs):
         log.append((task_id, status, result))
-        return original(task_id, status, result=result, content_ids=content_ids, command=command)
+        return original(task_id, status, result=result, content_ids=content_ids, command=command,
+                        **kwargs)
 
     monkeypatch.setattr(sheet_tasks, "write_status", spy)
     return log

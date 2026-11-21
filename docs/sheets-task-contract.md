@@ -138,7 +138,10 @@ The phone workflow uses one row for two phases: `DISCOVER` fills `Content IDs`, 
 
 | Situation | Result |
 |---|---|
-| Terminal (`DONE`/`FAILED`/`CANCELLED`) + a different Command | Reopened: same ID, command replaced, `attempt` reset, lease cleared, `REOPENED` event, status `QUEUED`. `Content IDs` and the catalogue are kept. |
+| Terminal (`DONE`/`FAILED`/`CANCELLED`) + any Command, including the one that just ran | Reopened: same ID, command replaced, `attempt` reset, lease cleared, `REOPENED` event, status `QUEUED`. `Content IDs` and the catalogue are kept. The worker clears the Command cell in its final write, so a command on a finished row is always a new request. |
+| Terminal + the row still shows `QUEUED`/`DISCOVERING`/`DOWNLOADING`/`PAUSED`/`STOPPED`/`STALLED` | The final write was lost. Reconcile writes the outcome again (Status, Result, Content IDs; Command untouched) and acts on any command next pass. |
+| `RECEIVED`/`QUEUED`/`RUNNING`/`STALLED` + `CANCEL` | `CANCELLED`; the row shows `CANCELLED` and the Command cell is cleared. A `CANCEL` on a finished row is just cleared. |
+| A command typed while the task runs | Kept: the worker's own writes never overwrite a Command cell that differs from the command it is running. |
 | `RECEIVED`/`QUEUED` + a different Command | Command replaced in place, `COMMAND_CHANGED` event. |
 | `RUNNING` + a different Command | Ignored until the current work finishes; the next reconcile sees the new command on a terminal task. |
 | `SUPERSEDED` + any Command | Ignored. The row already has a fresh ID from §1.4. |

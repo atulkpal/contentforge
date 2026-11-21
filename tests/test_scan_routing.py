@@ -385,3 +385,18 @@ def test_a_late_result_is_picked_up_even_while_the_scan_is_backed_off(env, monke
     assert w.tick()["executed"] == "alice-task"
     assert task_store.get_task("alice-task")["status"] == "DONE"
     assert catalogued("alice") == ["A1"]
+
+
+def test_a_cancel_typed_while_waiting_for_the_browser_stops_the_scan(env, monkeypatch):
+    browser = FakeBrowser(monkeypatch, {"alice": media("alice", "A1")})
+    browser.serving = False
+    env.task("alice-task", ALICE, "DISCOVER")
+    browser.on_poll = lambda: env.sheet.update(
+        range="'INBOX'!C2", body={"values": [["CANCEL"]]})
+
+    scan_worker(env, scan_timeout=30).tick()
+
+    assert task_store.get_task("alice-task")["status"] == "CANCELLED"
+    row = env.row_of(ALICE)
+    assert (row["Status"], row["Command"]) == ("CANCELLED", "")
+    assert instagram.read_scan_requests() == []

@@ -203,13 +203,18 @@ def park(task_id, reason) -> bool:
 
 
 def cancel(task_id) -> bool:
-    """Stop a task between files. Completed files are kept."""
+    """Stop a task between files. Completed files are kept.
+
+    A ``STALLED`` task (its worker died mid-run) is cancellable too, or a
+    CANCEL typed while the queue is paused would be ignored and the task
+    would run anyway on the next RUN.
+    """
     with _tx() as conn:
         cur = conn.execute("""
             UPDATE inbox_tasks
                SET status='CANCELLED', lease_id=NULL, lease_expires=NULL,
                    updated_at=CURRENT_TIMESTAMP
-             WHERE task_id=? AND status IN ('RECEIVED', 'QUEUED', 'RUNNING')
+             WHERE task_id=? AND status IN ('RECEIVED', 'QUEUED', 'RUNNING', 'STALLED')
         """, (task_id,))
         if cur.rowcount:
             _event(conn, task_id, "CANCELLED")

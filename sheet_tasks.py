@@ -126,46 +126,110 @@ def _new_task(row, task_id, command, url):
     )
 
 
+CANCELLED_MESSAGE = "Cancelled. Completed downloads are kept."
+TERMINAL_TASK_STATES = {"DONE", "FAILED", "CANCELLED"}
+# What a row shows while its task is still going. A finished task whose row
+# still shows one of these missed its final write (review #4).
+STALE_SHEET_STATES = IN_PROGRESS_SHEET_STATES | {"PAUSED", "STOPPED", "STALLED"}
+
+
 def _cancel_if_live(task_id):
     task = task_store.get_task(task_id)
-    if task and task["status"] in {"RECEIVED", "QUEUED", "RUNNING"}:
+    if task and task["status"] in {"RECEIVED", "QUEUED", "RUNNING", "STALLED"}:
         return task_store.cancel(task_id)
     return False
+
+
+def _without_status_prefix(text) -> str:
+    """``note()`` stores "IMPORTED · Found 4"; the row's Result is "Found 4"."""
+    text = str(text or "")
+    head, sep, tail = text.partition(" · ")
+    return tail if sep and head.isupper() and " " not in head else text
+
+
+def final_row_values(task):
+    """The Status and Result a finished task's row should show."""
+    status = str(task.get("status") or "").upper()
+    if status == "FAILED":
+        return "FAILED", str(task.get("error") or _without_status_prefix(task.get("result")))
+    if status == "CANCELLED":
+        result = _without_status_prefix(task.get("result"))
+        return "CANCELLED", result if result.lower().startswith("cancel") else CANCELLED_MESSAGE
+    return sheet_status(status, task.get("command")), _without_status_prefix(task.get("result"))
+
+
+def _row_is_stale(task, row) -> bool:
+    return (
+        str(task.get("status") or "").upper() in TERMINAL_TASK_STATES
+        and str(row.get("Status") or "").strip().upper() in STALE_SHEET_STATES
+    )
+
+
+def _repair_row(task, row) -> bool:
+    """Write a finished task's outcome to a row that still shows it running.
+
+    The Command cell is left alone: if the user typed something meanwhile it
+    is acted on next pass; a command the worker left there re-runs once,
+    which is harmless (downloads skip finished files).
+    """
+    status, result = final_row_values(task)
+    if not write_status(task["task_id"], status, result=result,
+                        content_ids=str(task.get("content_ids") or "")):
+        return False
+    row["Status"], row["Result"] = status, result
+    return True
+
+
+def _show_cancelled(task_id) -> None:
+    """Tell the row its CANCEL worked and clear the Command cell (review #3)."""
+    write_status(task_id, "CANCELLED", result=CANCELLED_MESSAGE, command="")
 
 
 def sync_tasks(rows=None, dry_run=False):
     """Mirror the sheet's rows into ``inbox_tasks``.
 
     New rows become queued tasks. A changed URL supersedes the old task and
-    issues a new ID. A new command on a finished row reopens that same task,
+    issues a new ID. A command on a finished row reopens that same task,
     because the ID lives as long as the row (§1.1). A ``CANCEL`` stops a task
-    that has not finished. ``dry_run`` describes the same decisions without
-    writing to the sheet or the queue.
+    that has not finished and shows ``CANCELLED`` on the row. A finished task
+    whose row still shows it running gets its final status written again.
+    ``dry_run`` describes the same decisions without writing to the sheet or
+    the queue.
     """
     rows = read_inbox() if rows is None else rows
     summary = {
         "created": [], "queued": [], "reopened": [],
-        "cancelled": [], "superseded": [], "moved": [],
+        "cancelled": [], "superseded": [], "moved": [], "repaired": [],
     }
     for task_id, row in owner_rows(rows).items():
         command = _command(row)
         url = _url(row)
-        if not command:
-            continue
         task = task_store.get_task(task_id)
 
+        same_source = task is not None and (not url or url == str(task.get("source_url") or ""))
+        if same_source and _row_is_stale(task, row):
+            # Fix the row first; a command on it is read again next pass,
+            # against the corrected Status.
+            if dry_run or _repair_row(task, row):
+                summary["repaired"].append(task_id)
+            continue
+
+        if not command:
+            continue
+
         if task is None:
-            summary["created"].append(task_id)
             if command == "CANCEL":
-                if dry_run or _cancel_if_live(task_id):
-                    summary["cancelled"].append(task_id)
+                # Nothing was ever started on this row; clear the cell.
+                if not dry_run:
+                    write_status(task_id, command="")
+                continue
+            summary["created"].append(task_id)
+            if dry_run:
+                summary["queued"].append(task_id)
             else:
-                if dry_run:
+                _new_task(row, task_id, command, url)
+                if task_store.enqueue(task_id):
                     summary["queued"].append(task_id)
-                else:
-                    _new_task(row, task_id, command, url)
-                    if task_store.enqueue(task_id):
-                        summary["queued"].append(task_id)
             continue
 
         # A different URL is a different request (contract §1.4). Nothing is
@@ -189,20 +253,27 @@ def sync_tasks(rows=None, dry_run=False):
             if dry_run or task_store.set_sheet_row(task_id, row["row"]):
                 summary["moved"].append(task_id)
 
+        status = str(task.get("status") or "").upper()
         if command == "CANCEL":
-            if dry_run or _cancel_if_live(task_id):
+            if dry_run:
+                if status not in TERMINAL_TASK_STATES | {"SUPERSEDED"}:
+                    summary["cancelled"].append(task_id)
+            elif _cancel_if_live(task_id):
                 summary["cancelled"].append(task_id)
+                _show_cancelled(task_id)
+            elif status in TERMINAL_TASK_STATES:
+                # It finished before the CANCEL was read; nothing to stop.
+                write_status(task_id, command="")
             continue
 
-        status = str(task.get("status") or "").upper()
-        if status in {"DONE", "FAILED", "CANCELLED"}:
+        if status in TERMINAL_TASK_STATES:
             # The worker clears the Command cell in the same write that
             # records the outcome, so a command on a finished row is a fresh
             # request even when it repeats the last one (DISCOVER again).
             # While the sheet still shows the run as in progress, that final
             # write has not landed and the command is the old one.
             sheet_state = str(row.get("Status") or "").strip().upper()
-            if sheet_state not in IN_PROGRESS_SHEET_STATES:
+            if sheet_state not in STALE_SHEET_STATES:
                 if dry_run or task_store.reopen(task_id, command):
                     summary["reopened"].append(task_id)
             continue
@@ -274,7 +345,8 @@ def sheet_status(status, command=None) -> str:
     return "QUEUED"
 
 
-def write_status(task_id, status=None, result=None, content_ids=None, command=None):
+def write_status(task_id, status=None, result=None, content_ids=None, command=None,
+                 expect_command=None):
     """Write a task's outcome to whichever row currently holds its ID (§7).
 
     Returns True when the row was found (even if the values were already
@@ -299,7 +371,8 @@ def write_status(task_id, status=None, result=None, content_ids=None, command=No
         task_store.park(task_id, AMBIGUOUS_MESSAGE)
         return False
 
-    outcome = sheets_sync.write_task_row(task_id, status, result, content_ids, command=command)
+    outcome = sheets_sync.write_task_row(task_id, status, result, content_ids, command=command,
+                                         expect_command=expect_command)
     if outcome == sheets_sync.MISSING:
         task_store.record_event(task_id, "ROW_LOST", "INBOX row no longer present")
         return False

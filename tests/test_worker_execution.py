@@ -369,3 +369,95 @@ def test_a_sheet_write_failure_does_not_lose_the_download(env, monkeypatch):
     assert all(a["status"] == "Downloaded" for a in database.get_assets())
     assert task_store.get_task("t1")["status"] == "DONE", "the queue records the work even when the Sheet is down"
     assert w.last_error and "Sheets is unreachable" in w.last_error
+
+
+# -- review #3, #4, #5, #10: the row and the queue stay in step ---------------
+
+
+def test_a_cancel_read_by_reconcile_shows_on_the_row_and_clears_the_command(env):
+    url = "https://example.com/queued"
+    env.task("t1", url, "DOWNLOAD", content_ids="AAA")
+    env.sheet.update(range="'INBOX'!C2:D2", body={"values": [["CANCEL", "DOWNLOADING"]]})
+
+    summary = sheet_tasks.reconcile()
+
+    assert summary["cancelled"] == ["t1"]
+    row = env.row_of(url)
+    assert (row["Status"], row["Command"]) == ("CANCELLED", "")
+    env.sheet.update(range="'INBOX'!C2", body={"values": [["DOWNLOAD"]]})
+    assert sheet_tasks.reconcile()["reopened"] == ["t1"], "the row takes new commands again"
+
+
+def test_a_stalled_task_can_be_cancelled(env):
+    url = "https://example.com/stalled"
+    env.task("t1", url, "DOWNLOAD", content_ids="AAA")
+    assert task_store.claim("dead", ttl=-1)
+    assert task_store.reap_expired() == ["t1"]
+    env.sheet.update(range="'INBOX'!C2", body={"values": [["CANCEL"]]})
+
+    sheet_tasks.reconcile()
+
+    assert task_store.get_task("t1")["status"] == "CANCELLED"
+    assert env.row_of(url)["Status"] == "CANCELLED"
+
+
+def test_a_missed_final_write_is_repaired_and_the_row_takes_commands_again(env, monkeypatch):
+    url = "https://example.com/missed"
+    env.asset("AAA")
+    env.task("t1", url, "DOWNLOAD", content_ids="AAA")
+    fake_downloads(monkeypatch)
+    real = sheets_sync.write_task_row
+
+    def drop_the_final_write(task_id, status, *args, **kwargs):
+        if status == "DOWNLOADED":
+            raise RuntimeError("Sheets 503")
+        return real(task_id, status, *args, **kwargs)
+
+    monkeypatch.setattr(sheets_sync, "write_task_row", drop_the_final_write)
+    env.worker().tick()
+    monkeypatch.setattr(sheets_sync, "write_task_row", real)
+    assert task_store.get_task("t1")["status"] == "DONE"
+    assert env.row_of(url)["Status"] == "DOWNLOADING", "the final write was lost"
+
+    assert sheet_tasks.reconcile()["repaired"] == ["t1"]
+    row = env.row_of(url)
+    assert row["Status"] == "DOWNLOADED"
+    assert row["Result"] == "Downloaded 1/1 successfully"
+
+    env.sheet.update(range="'INBOX'!C2", body={"values": [["DISCOVER"]]})
+    assert sheet_tasks.reconcile()["reopened"] == ["t1"]
+
+
+def test_a_cancel_typed_during_the_last_file_is_not_erased(env, monkeypatch):
+    url = "https://example.com/last-file"
+    env.asset("AAA")
+    env.task("t1", url, "DOWNLOAD", content_ids="AAA")
+    fake_downloads(monkeypatch, after_first=lambda: env.sheet.update(
+        range="'INBOX'!C2", body={"values": [["CANCEL"]]}))
+
+    env.worker().tick()
+
+    row = env.row_of(url)
+    assert row["Status"] == "DOWNLOADED"
+    assert row["Command"] == "CANCEL", "the typed command survives the final write"
+    sheet_tasks.reconcile()
+    assert env.row_of(url)["Command"] == "", "a CANCEL on a finished row is cleared"
+
+
+def test_a_cancel_typed_during_a_batch_stops_the_next_batch(env, monkeypatch):
+    url = "https://example.com/batches"
+    for name in ("AAA", "BBB"):
+        env.asset(name)
+    env.task("t1", url, "DOWNLOAD", content_ids="AAA, BBB")
+    fake_downloads(monkeypatch, after_first=lambda: env.sheet.update(
+        range="'INBOX'!C2", body={"values": [["CANCEL"]]}))
+
+    w = env.worker(batch_size=1)
+    w.tick()
+    assert env.row_of(url)["Command"] == "CANCEL"
+
+    w.tick()  # reconcile reads the CANCEL before the next batch is claimed
+
+    assert task_store.get_task("t1")["status"] == "CANCELLED"
+    assert [a["status"] for a in database.get_assets()].count("Queued") == 1
+    assert env.row_of(url)["Status"] == "CANCELLED"

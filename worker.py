@@ -338,6 +338,8 @@ class Worker:
                     len(summary.get("created", [])), len(summary.get("queued", [])),
                     len(summary.get("reopened", [])), len(summary.get("cancelled", [])),
                 )
+                if summary.get("repaired"):
+                    self.log.info("rewrote the final status of %d stale row(s)", len(summary["repaired"]))
             except Exception as exc:  # noqa: BLE001 - the worker must survive one bad poll
                 self.last_error = f"reconcile failed: {exc}"[:2000]
                 self.log.exception("reconcile failed")
@@ -460,6 +462,10 @@ class Worker:
                 task["task_id"], status, result=result,
                 content_ids=str(task.get("content_ids") or "") if content_ids is None else content_ids,
                 command=command,
+                # Keep a command the user typed while this task ran, except
+                # the CANCEL this write is answering.
+                expect_command=(task.get("command")
+                                if command is not None and status != "CANCELLED" else None),
             )
         except Exception as exc:  # noqa: BLE001 - the Sheet must not own the queue
             self.last_error = f"sheet write failed for {task['task_id']}: {exc}"[:2000]
@@ -602,6 +608,25 @@ class Worker:
             self._write(task, "IMPORTED", result, content_ids=content_ids, command="")
             self._mirror_catalogue(content_ids)
 
+    def _cancel_requested(self, task) -> bool:
+        """The task's row now says CANCEL (checked at most every few seconds)."""
+        if task.get("sheet_row") is None:
+            return False
+        now = time.monotonic()
+        if now < getattr(self, "_next_cancel_check", 0.0):
+            return False
+        self._next_cancel_check = now + 5.0
+        try:
+            live = next(
+                (r for r in sheet_tasks.read_inbox(ensure=False)
+                 if str(r.get("Task ID") or "") == task["task_id"]),
+                None,
+            )
+        except Exception:  # noqa: BLE001 - a read failure must not end the wait
+            self.log.exception("could not read the inbox while waiting for a scan")
+            return False
+        return bool(live) and str(live.get("Command") or "").strip().upper() == "CANCEL"
+
     def _backed_off_scans(self):
         """Timed-out scans to skip this pass, so the rest of the queue moves.
 
@@ -690,6 +715,11 @@ class Worker:
                 result = instagram.read_scan_result(task_id)
                 if result is not None:
                     break
+                if self._cancel_requested(task):
+                    instagram.finish_scan_request(task_id)
+                    if task_store.cancel(task_id):
+                        self._write(task, "CANCELLED", sheet_tasks.CANCELLED_MESSAGE, command="")
+                    return
                 # Only a dead browser fails this task. An ``error`` status
                 # from another queued request belongs to that request's
                 # result file, not to this task.
