@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from redact import redact
+from core.osutil import pid_alive, write_json_atomic
 
 ROOT = Path(__file__).resolve().parent
 DATA_ROOT = ROOT / "data"
@@ -206,26 +207,17 @@ def get_browser_state():
 
 def _write_browser_state(state_path: Path, state: dict):
     """Write state atomically so the app and worker never read partial JSON."""
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path = state_path.with_suffix(state_path.suffix + ".tmp")
-    temp_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp_path, state_path)
+    write_json_atomic(state_path, state, fsync=False)
 
 
 def _worker_is_alive(state: dict) -> bool:
-    """Check the Python worker PID; older releases stored it as browser_pid."""
-    raw_pid = state.get("worker_pid") or state.get("browser_pid")
-    try:
-        pid = int(raw_pid)
-        if pid <= 0:
-            return False
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        # The process exists, but Windows denied the liveness probe.
-        return True
-    except (TypeError, ValueError, OSError):
-        return False
+    """Check the Python worker PID; older releases stored it as browser_pid.
+
+    ``os.kill(pid, 0)`` is not a liveness probe on Windows: it sends CTRL+C,
+    and from a process without a console (the worker runs under pythonw) it
+    fails, so a running browser looked dead.
+    """
+    return pid_alive(state.get("worker_pid") or state.get("browser_pid"))
 
 
 def start_browser_session(url: str | None = None, limit: int = 50):

@@ -7,9 +7,10 @@ picks it up on its next pass and leaves its answers here for the UI to read.
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
+
+from core.osutil import write_json_atomic
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 FULL_SYNC_REQUEST = DATA / "catalogue_sync_request.json"
@@ -25,11 +26,7 @@ def _read(path, default):
 
 
 def _write(path, payload) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    write_json_atomic(path, payload, fsync=False)
 
 
 # -- full catalogue sync ------------------------------------------------------
