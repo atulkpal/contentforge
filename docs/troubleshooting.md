@@ -57,6 +57,7 @@ they appear. `logs\worker.log` has the detail behind every sheet status.
 | "You are on an individual media page." | The link is a post, not a profile | Use the profile link `https://www.instagram.com/<name>/`, or `DISCOVER` the post link (single item) |
 | "The submitted URL is not an Instagram profile URL." / "The submitted Instagram URL is not a profile URL." / "Invalid Instagram profile URL submitted through Sheets." | The link is not `instagram.com/<name>/` | Fix the link in column A |
 | "Chrome debugging connection closed." / "The Instagram browser stopped." | The dedicated window was closed during a scan | `DISCOVER` again; a closed window is reopened automatically once |
+| `QUEUED` · "Waiting for the dedicated Instagram browser to finish this scan." then `FAILED` · "The Instagram browser did not finish this scan after 3 waits…" | The dedicated window is closed, signed out or stuck on a challenge. Other rows keep running meanwhile | Open the window and sign in to Instagram, then `DISCOVER` again |
 | `IMPORTED` with "no new links" / "No unseen links in the currently accessible portion…" | Everything visible was already collected, or Instagram stopped loading more | Nothing to do, or try again later |
 | "Instagram Chrome worker failed: …" | Unexpected browser error | See `data\instagram_browser_worker.log`; `DISCOVER` again |
 
