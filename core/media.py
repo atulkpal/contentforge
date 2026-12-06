@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import database
+from core import osutil
 from downloader import DOWNLOAD_ROOT
 
 MEDIA_REMOVED = "Media removed"
@@ -124,7 +125,7 @@ def _keep_thumbnail(asset, files) -> None:
              "-vf", "scale=320:-2", "-q:v", "5", str(target)],
             check=False, timeout=60,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=osutil.NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         pass

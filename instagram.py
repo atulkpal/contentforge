@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from redact import redact
+from core import osutil
 from core.osutil import pid_alive, write_json_atomic
 
 ROOT = Path(__file__).resolve().parent
@@ -249,7 +250,7 @@ def start_browser_session(url: str | None = None, limit: int = 50):
     })
     _write_browser_state(control_path, {"action": None})
 
-    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+    flags = (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | osutil.NO_WINDOW) if os.name == "nt" else 0
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as log:
@@ -383,7 +384,8 @@ def download_instagram(asset: dict, use_chrome_cookies: bool = False, cookies_fi
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         proc = subprocess.run(
-            cmd, cwd=ROOT, capture_output=True, text=True, timeout=900
+            cmd, cwd=ROOT, capture_output=True, text=True, timeout=900,
+            creationflags=osutil.NO_WINDOW,
         )
     except subprocess.TimeoutExpired as exc:
         with log_path.open("a", encoding="utf-8") as log:

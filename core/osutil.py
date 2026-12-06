@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 
+# Console tools (gallery-dl, ffprobe, a python.exe helper) started from the
+# windowless worker would each open a console that flashes up and steals the
+# focus. Every child process ContentForge starts passes this flag.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 STILL_ACTIVE = 259
 # A process may start a moment before it records its start time, and clock
 # rounding differs between the two sources.
