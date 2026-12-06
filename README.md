@@ -8,6 +8,8 @@ ContentForge discovers, downloads and catalogues the Instagram and YouTube media
 
 Everything runs on your own machine. The catalogue lives in SQLite, the media lives in a folder you own, and nothing is uploaded anywhere except the spreadsheet rows you explicitly ask for.
 
+**Open source · MIT licence.** Free to use, change and share. [Download the latest release](https://github.com/atulkpal/contentforge/releases/latest), then follow the [setup guide](docs/setup.md). The guide covers the Google Sheet and the Chrome extension. If you'd rather not set it up yourself, Ashwath AI can do it for you (setup service: see the [ContentForge page](https://ashwathai.online/products/contentforge/)).
+
 ## What it does
 
 - **Catalogue** — one SQLite library for every asset: platform, creator, caption, status, local file path, carousel composition.
