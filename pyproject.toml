@@ -1,6 +1,6 @@
 [project]
 name = "contentforge"
-version = "2.0.0"
+version = "2.1.0"
 description = "A local-first archive for Instagram and YouTube, run from a Google Sheet on your phone."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,6 +13,11 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.14",
 ]
+
+[project.urls]
+Homepage = "https://ashwathai.online/products/contentforge/"
+Repository = "https://github.com/atulkpal/contentforge"
+Privacy = "https://ashwathai.online/products/contentforge/privacy/"
 
 [tool.ruff]
 line-length = 160

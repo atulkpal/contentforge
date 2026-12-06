@@ -140,10 +140,14 @@ Only download and reuse content you are authorised to use. A public post is not 
 
 Secrets stay local. Read [`SECURITY.md`](SECURITY.md) before using the Sheets integration on a shared machine.
 
+## Privacy
+
+ContentForge sends nothing to us: no account, no server, no analytics. If you connect Google Sheets, the sign-in stays on your PC and is used only for the spreadsheet you choose. Read the [privacy policy](PRIVACY.md) (published at [ashwathai.online/products/contentforge/privacy](https://ashwathai.online/products/contentforge/privacy/)).
+
 ## Licence
 
 [MIT](LICENSE)
 
 ---
 
-Built by **Ashwath AI** · created by **Atul Pal** ([@atulkpal](https://github.com/atulkpal)).
+Built by **[Ashwath AI](https://ashwathai.online/)** · created by **Atul Pal** ([@atulkpal](https://github.com/atulkpal)) · [ContentForge home page](https://ashwathai.online/products/contentforge/) · [Terms](https://ashwathai.online/terms/)
