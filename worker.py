@@ -169,6 +169,7 @@ class Worker:
         # None means "follow the configuration": checked on every pass, so
         # connecting Google or choosing a spreadsheet needs no restart.
         self._remote_override = None if remote_enabled is None else bool(remote_enabled)
+        self._google_disconnected = False
         self.worker_id = f"worker-{os.getpid()}"
         self.lock = WorkerLock(lock_path)
         self.heartbeat_path = Path(heartbeat_path)
@@ -205,6 +206,17 @@ class Worker:
     @remote_enabled.setter
     def remote_enabled(self, value) -> None:
         self._remote_override = None if value is None else bool(value)
+
+    def _note_google_disconnected(self) -> None:
+        """Say once, loudly, that the Sheet is off; local work carries on.
+
+        Before, the worker went quiet for days when Google refused the
+        sign-in: it only stopped writing ``reconcile`` lines.
+        """
+        self.last_error = sheets_sync.DISCONNECTED_MESSAGE
+        if not self._google_disconnected:
+            self._google_disconnected = True
+            self.log.warning(sheets_sync.DISCONNECTED_MESSAGE)
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -350,9 +362,19 @@ class Worker:
                 )
                 if summary.get("repaired"):
                     self.log.info("rewrote the final status of %d stale row(s)", len(summary["repaired"]))
+                if self._google_disconnected:
+                    self._google_disconnected = False
+                    self.log.info("Google is connected again; the phone INBOX is back on")
             except Exception as exc:  # noqa: BLE001 - the worker must survive one bad poll
-                self.last_error = f"reconcile failed: {exc}"[:2000]
-                self.log.exception("reconcile failed")
+                if isinstance(exc, sheets_sync.GoogleDisconnected) or sheets_sync._is_refused_sign_in(exc):
+                    if not isinstance(exc, sheets_sync.GoogleDisconnected):
+                        sheets_sync._set_aside_token()
+                    self._note_google_disconnected()
+                else:
+                    self.last_error = f"reconcile failed: {exc}"[:2000]
+                    self.log.exception("reconcile failed")
+        elif self._remote_override is None and sheets_sync.needs_reconnect():
+            self._note_google_disconnected()
 
         self.service_sheet_actions()
 

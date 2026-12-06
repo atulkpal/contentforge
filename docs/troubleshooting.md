@@ -8,6 +8,7 @@ they appear. `logs\worker.log` has the detail behind every sheet status.
 | Message | Cause | Fix |
 |---|---|---|
 | **WORKER: OFFLINE** / "The background worker is not running. Queued work waits until it starts." | The worker process is not running | Press **Start worker**, or run `run_contentforge.bat`. Install the logon task so it starts by itself ([setup §3](setup.md#3-start-the-worker-automatically-recommended)) |
+| "Google is disconnected (the sign-in expired or was removed), so the phone INBOX is off." | A spreadsheet is chosen but Google refused the saved sign-in (most often: the OAuth app is still in **Testing**, where a sign-in lasts 7 days) | Settings → **Connect Google account**. To stop it happening every week, publish the OAuth app ([setup §4.1](setup.md#41-create-a-google-cloud-oauth-client-once)) |
 | "Google Sheets is not set up, so the phone INBOX is off." | No spreadsheet, OAuth client or sign-in yet | Optional. Follow [setup §4](setup.md#4-google-sheets-control-from-your-phone-optional) when you want it |
 | Batch size card shows "—" | The worker has not reported a batch size yet (just started, or Sheets not set up) | Wait a minute; without Sheets the worker uses 10 |
 | "Chrome bridge unavailable. Restart ContentForge and check port 8765." | Another program uses port 8765, or a second ContentForge UI is open | Close other ContentForge windows; restart the UI. `netstat -ano | findstr 8765` shows who holds the port |
@@ -25,7 +26,8 @@ they appear. `logs\worker.log` has the detail behind every sheet status.
 | "No Google spreadsheet is configured." | No spreadsheet saved | Settings → **SPREADSHEET LINK OR ID** → **Save spreadsheet** |
 | "{ID} is not present in the local catalogue." (deletion requests) | The sheet asks to delete something this PC does not have | Press **Clear stale request** |
 | Google shows "access blocked" or "app not verified" | The OAuth app is in testing and your address is not a test user | Add yourself under **OAuth consent screen → Test users** |
-| Google asks you to sign in again although you did before | The Google token expired or was revoked | Sign in again; the old token is set aside automatically |
+| Google asks you to sign in again although you did before | The Google token expired or was revoked | Sign in again; the old token is set aside automatically. Every 7 days? Publish the OAuth app ([setup §4.1](setup.md#41-create-a-google-cloud-oauth-client-once)) |
+| "Google did not return a sign-in. Please try Connect Google account again." | The browser sign-in finished without giving ContentForge a token | Press **Connect Google account** again and finish every step in the browser |
 
 ## Google Sheet INBOX (Status / Result)
 
@@ -95,5 +97,6 @@ they appear. `logs\worker.log` has the detail behind every sheet status.
 |---|---|---|
 | "Another ContentForge worker is already running (pid N). Exiting." | A worker is already running (often the logon task) | Nothing: only one may run. This is expected when the launcher starts after the logon task |
 | The same "already running (pid N)" line repeats and the UI still shows the worker offline | Older versions only: the worker crashed and Windows gave its PID to another program | Update ContentForge; the worker now ignores a reused PID. On an older copy, delete `data/worker.lock` once and start the worker |
-| "reconcile failed: … invalid_grant: Token has been expired or revoked" | The Google token was revoked | Settings → **Connect Google account** (or run any Sheets action; the sign-in page opens) |
+| "reconcile failed: … invalid_grant: Token has been expired or revoked" | Older versions only: the Google token was revoked | Update ContentForge, then Settings → **Connect Google account** |
+| "Google is disconnected …" (a WARNING, once) | Google refused the sign-in; the worker set it aside and carries on with local work | Settings → **Connect Google account**; the worker picks the new sign-in up within 15 seconds, no restart needed |
 | "catalogue sync failed; it will be retried" | A temporary Sheets or network error | Nothing; it retries on the next idle pass |

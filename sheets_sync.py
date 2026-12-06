@@ -42,6 +42,7 @@ CONTROL_HEADERS = ["Setting", "Value", "Updated At"]
 SETTINGS_DEFAULTS = {"Batch Size": "10"}
 # Reuse the OAuth service and avoid repeated spreadsheet schema discovery.
 _SERVICE = None
+_SERVICE_STAMP = None
 _SCHEMA_READY = False
 _READ_CACHE = {}
 
@@ -63,6 +64,11 @@ def _execute_with_backoff(request, attempts=5):
         try:
             return request.execute()
         except Exception as exc:
+            if _is_refused_sign_in(exc):
+                # The token died while the client was cached (worker running
+                # for days): set it aside so the UI asks for a new sign-in.
+                _set_aside_token()
+                raise GoogleDisconnected(DISCONNECTED_MESSAGE) from exc
             retryable = _is_quota_error(exc) or _is_transient_transport_error(exc)
             if not retryable or attempt == attempts - 1:
                 raise
@@ -241,10 +247,75 @@ def _row(asset):
     ]
 
 
-def _service():
+class GoogleDisconnected(RuntimeError):
+    """Google refused the saved sign-in, or there is none: a person must reconnect."""
+
+
+DISCONNECTED_MESSAGE = (
+    "Google is disconnected (the sign-in expired or was removed), so the phone INBOX is off. "
+    "Press Connect Google account in Settings to turn it back on."
+)
+
+
+def _token_stamp():
+    """Identifies the saved sign-in, so a new one replaces a remembered client."""
+    try:
+        stat = TOKEN_FILE.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def needs_reconnect() -> bool:
+    """A spreadsheet is chosen but there is no sign-in to reach it with."""
+    return bool(spreadsheet_id()) and not TOKEN_FILE.exists()
+
+
+def _set_aside_token() -> None:
+    """Keep a refused sign-in for reference; its absence is what asks for a new one."""
     global _SERVICE
-    if _SERVICE is not None:
+    _SERVICE = None
+    try:
+        TOKEN_FILE.replace(TOKEN_FILE.with_name(TOKEN_FILE.stem + ".revoked.json"))
+    except OSError:
+        pass
+
+
+def _is_refused_sign_in(exc) -> bool:
+    # google.auth.exceptions.RefreshError: Google said no (expired or revoked
+    # refresh token). A TransportError is only the network and keeps the token.
+    return type(exc).__name__ == "RefreshError"
+
+
+def connect():
+    """The sign-in a person starts from Settings: always a fresh one.
+
+    A connection remembered from before would otherwise answer at once
+    without signing in, and the button would only flash.
+    """
+    global _SERVICE
+    _SERVICE = None
+    service = _service(interactive=True)
+    if not TOKEN_FILE.exists():
+        raise RuntimeError("Google did not return a sign-in. Please try Connect Google account again.")
+    return service
+
+
+def _service(interactive=False):
+    """The Sheets client, signed in with the saved token.
+
+    Only ``connect`` may open a browser sign-in. Everywhere else (the
+    background worker above all) a missing or refused sign-in raises
+    ``GoogleDisconnected``: a sign-in opened from a windowless process waits
+    for someone who never sees it, and the worker hung that way for hours.
+    """
+    global _SERVICE, _SERVICE_STAMP
+    stamp = _token_stamp()
+    if _SERVICE is not None and stamp is not None and stamp == _SERVICE_STAMP:
         return _SERVICE
+    # No token, or a new sign-in saved by Settings: never keep using the old
+    # one, or its refusal would later set the new, good token aside.
+    _SERVICE = None
     try:
         from google.oauth2.credentials import Credentials
         from google_auth_oauthlib.flow import InstalledAppFlow
@@ -268,21 +339,21 @@ def _service():
     if creds and creds.expired and creds.refresh_token:
         try:
             creds.refresh(Request())
-        except Exception:
-            # A revoked or expired refresh token cannot be renewed; keep the
-            # old file for reference and fall through to a fresh sign-in.
-            try:
-                TOKEN_FILE.replace(TOKEN_FILE.with_name(TOKEN_FILE.stem + ".revoked.json"))
-            except OSError:
-                pass
+        except Exception as exc:
+            if not _is_refused_sign_in(exc):
+                raise  # the network, not the sign-in: try again next pass
+            _set_aside_token()
             creds = None
     if not creds or not creds.valid:
+        if not interactive:
+            raise GoogleDisconnected(DISCONNECTED_MESSAGE)
         flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_FILE), scopes)
         creds = flow.run_local_server(host="localhost", port=0, open_browser=True, prompt="consent")
         TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
         try: TOKEN_FILE.chmod(0o600)
         except OSError: pass
     _SERVICE = build("sheets", "v4", credentials=creds, cache_discovery=False)
+    _SERVICE_STAMP = _token_stamp()
     return _SERVICE
 
 

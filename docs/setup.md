@@ -75,7 +75,19 @@ of truth.
 3. **APIs & Services → Library**: search for **Google Sheets API** and press **Enable**.
 4. **APIs & Services → OAuth consent screen**: choose **External**, fill in an
    app name and your email, and under **Test users** add your own Google
-   address. You do not need to publish the app.
+   address.
+
+   **Then publish it, or you will sign in again every week.** While the app's
+   publishing status is **Testing**, Google lets a sign-in last only 7 days.
+   Under **Audience** (older consoles: **OAuth consent screen**) press
+   **Publish app** to move it to **In production**. You do not need Google's
+   verification for your own use. Leave the **App logo** empty, because a logo
+   sends the app to Google for review. If the Branding page insists on a home
+   page and privacy policy link, use pages you control (for example the
+   `PRIVACY.md` of your own copy of this project on GitHub) and list their
+   domain under **Authorised domains**. Staying in Testing also works: when the
+   week is up, ContentForge says "Google is disconnected" and you press
+   **Connect Google account** again.
 5. **APIs & Services → Credentials → Create credentials → OAuth client ID**,
    application type **Desktop app**. Press **Download JSON**.
 6. Save the downloaded file as **`data\google_oauth_client.json`** in the project
@@ -96,9 +108,9 @@ variable `CONTENTFORGE_SPREADSHEET_ID`). The checklist on Settings now shows
 ### 4.3 Sign in
 
 1. In **Settings**, press **Connect Google account**.
-2. A Google sign-in page opens. Choose your account. Because the app is in
-   testing, Google shows "Google hasn't verified this app": press
-   **Continue**. Allow access to Google Sheets.
+2. A Google sign-in page opens. Choose your account. Because the app is not
+   verified, Google shows "Google hasn't verified this app": press
+   **Advanced → Go to … (unsafe)** or **Continue**. Allow access to Google Sheets.
 3. The browser says the authentication flow has completed. Close it.
 
 **Check:** the checklist shows three ✅. Within a minute the worker creates the

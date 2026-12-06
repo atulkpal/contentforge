@@ -31,6 +31,7 @@ from core.acquisition import (
 )
 from instagram_bridge import start_bridge, read_inbox, clear_inbox
 import config
+import sheets_sync
 from sheets_sync import (CLIENT_FILE, TOKEN_FILE)
 
 ROOT = Path(__file__).resolve().parent
@@ -119,7 +120,9 @@ def operations_panel():
         st.caption(f"Last error: {str(beat['last_error'])[:300]}")
     if not online:
         st.caption("Queued work waits until the worker starts. The logon task or run_contentforge.bat starts it automatically.")
-    if not (TOKEN_FILE.exists() and config.spreadsheet_id()):
+    if config.spreadsheet_id() and not TOKEN_FILE.exists():
+        st.warning(sheets_sync.DISCONNECTED_MESSAGE)
+    elif not config.spreadsheet_id():
         st.caption("Google Sheets is not set up, so the phone INBOX is off. Everything else works; set it up in Settings when you want it.")
     left, right = st.columns(2)
     if online:
@@ -997,8 +1000,7 @@ elif page == "Settings":
         if st.button("Connect Google account", type="primary", use_container_width=True):
             try:
                 with st.spinner("Complete the Google sign-in in the browser window that opens…"):
-                    from sheets_sync import _service
-                    _service()
+                    sheets_sync.connect()
                 worker_requests.request_full_sync("first connection")
                 st.success("Connected. The worker mirrors the full catalogue on its next pass.")
                 st.rerun()
