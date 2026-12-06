@@ -127,7 +127,31 @@ class FakeSheets:
         for item in (body or {}).get("data") or []:
             self.update(range=item["range"], body={"values": item["values"]})
             self.calls.pop()
-        return _Request({"replies": []})
+        replies = []
+        titles = list(self._tabs)
+        for request in (body or {}).get("requests") or []:
+            if "addSheet" in request:
+                title = request["addSheet"]["properties"]["title"]
+                self._tabs.setdefault(title, [])
+                replies.append({"addSheet": {"properties": {"title": title, "sheetId": list(self._tabs).index(title)}}})
+                continue
+            cells = request.get("updateCells")
+            if cells:  # a typed value written into one tab by sheetId
+                grid = cells["range"]
+                title = titles[grid["sheetId"]] if grid["sheetId"] < len(titles) else None
+                for r, row in enumerate(cells.get("rows") or []):
+                    for c, value in enumerate(row.get("values") or []):
+                        text = (value.get("userEnteredValue") or {}).get("stringValue")
+                        if title is not None and text is not None:
+                            rows = self._tabs[title]
+                            while len(rows) <= grid["startRowIndex"] + r:
+                                rows.append([])
+                            target = rows[grid["startRowIndex"] + r]
+                            col = grid["startColumnIndex"] + c
+                            target.extend([""] * (col + 1 - len(target)))
+                            target[col] = text
+            replies.append({})
+        return _Request({"replies": replies})
 
     # -- parsing ------------------------------------------------------------
 

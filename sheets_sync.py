@@ -367,15 +367,22 @@ def _safe_title(value):
     return (value or "Unknown Creator")[:90]
 
 
-def _ensure_tab(service, tabs, title):
+def _ensure_tab(service, tabs, title, headers=None):
+    """Create ``title`` if missing, with ``headers`` (the catalogue's by default).
+
+    The INBOX passes its own: it used to get the catalogue's 22 headings, so on
+    a brand-new spreadsheet I1:O1 held "Duration (seconds)…", the INBOX layout
+    was "unknown" and the worker could never write its status panels.
+    """
+    headers = HEADERS if headers is None else headers
     if title in tabs: return tabs[title]
     body = {"requests": [{"addSheet": {"properties": {"title": title}}}]}
     response = service.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id(), body=body).execute()
     sid = response["replies"][0]["addSheet"]["properties"]["sheetId"]
     tabs[title] = sid
     service.spreadsheets().values().update(
-        spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1:V1",
-        valueInputOption="RAW", body={"values": [HEADERS]}
+        spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1",
+        valueInputOption="RAW", body={"values": [headers]}
     ).execute()
     return sid
 
@@ -450,7 +457,7 @@ def _sync_tab(service, title, rows):
 
 def _ensure_values_tab(service, title, headers, defaults=None):
     tabs = _sheet_map(service)
-    _ensure_tab(service, tabs, title)
+    _ensure_tab(service, tabs, title, headers)
     got = service.spreadsheets().values().get(spreadsheetId=spreadsheet_id(), range=f"'{title}'!A1:Z200").execute().get("values", [])
     if title == INBOX_TAB:
         # Migrate the original six-column layout without losing submitted URLs or IDs.
