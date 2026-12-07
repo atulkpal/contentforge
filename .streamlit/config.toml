@@ -10,3 +10,13 @@ port = 8501
 # No usage statistics are sent to Streamlit ("no telemetry").
 gatherUsageStats = false
 serverAddress = "localhost"
+
+[theme]
+# The app is always dark (see inject_css in app.py). Streamlit must know it
+# too, or its own widgets (search box, dropdowns, page number, tables) stay
+# light grey and the app's light text on them can't be read.
+base = "dark"
+backgroundColor = "#11141B"
+secondaryBackgroundColor = "#202632"
+textColor = "#F3F0E8"
+primaryColor = "#D9F34A"
