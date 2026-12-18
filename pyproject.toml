@@ -1,6 +1,6 @@
 [project]
 name = "contentforge"
-version = "2.1.0"
+version = "2.1.1"
 description = "A local-first archive for Instagram and YouTube, run from a Google Sheet on your phone."
 readme = "README.md"
 requires-python = ">=3.11"
