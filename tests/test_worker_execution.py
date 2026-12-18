@@ -461,3 +461,19 @@ def test_a_cancel_typed_during_a_batch_stops_the_next_batch(env, monkeypatch):
     assert task_store.get_task("t1")["status"] == "CANCELLED"
     assert [a["status"] for a in database.get_assets()].count("Queued") == 1
     assert env.row_of(url)["Status"] == "CANCELLED"
+
+
+def test_a_profile_row_downloads_every_post_of_that_creator_not_only_its_listed_ids(env, monkeypatch):
+    url = "https://www.youtube.com/@chan"
+    env.task("t1", url, "DOWNLOAD", content_ids="AAA, BBB")
+    for name in ("AAA", "BBB", "CCC", "DDD", "EEE"):
+        env.asset(name)
+    fake_downloads(monkeypatch)
+
+    w = env.worker(batch_size=10)
+    w.tick()
+    w.tick()
+
+    assert all(a["status"] == "Downloaded" for a in database.get_assets()), \
+        "posts not listed in the row's Content IDs were left behind"
+    assert task_store.get_task("t1")["status"] == "DONE"

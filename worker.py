@@ -960,6 +960,16 @@ class Worker:
             self._fail_task(task, "No catalogue row matches this task's Content IDs.")
             return
 
+        # A profile or channel row stands for every post of that creator, not
+        # only the few IDs the last DISCOVER wrote into the cell. Without this a
+        # profile with 80 queued posts downloaded 2 and reported "all done".
+        scope = (media.assets_for_row(get_assets(), task.get("source_url"), content_ids)
+                 if task.get("sheet_row") and not only_failed else [])
+        if len(scope) > len(assets):
+            content_ids = ", ".join(ui_tasks.content_ids_for([a["id"] for a in scope]))
+            wanted = [value.strip() for value in content_ids.split(",") if value.strip()]
+            assets = acquisition.select_assets(get_assets(), wanted)
+
         if only_failed:
             for asset in assets:
                 if str(asset.get("status") or "").lower() == "failed":
