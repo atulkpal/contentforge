@@ -127,7 +127,7 @@ def next_scan_request():
     return None
 
 
-def write_scan_result(task_id: str, status: str, message: str, items=None):
+def write_scan_result(task_id: str, status: str, message: str, items=None, note: str = ""):
     """Publish one scan's outcome under its task ID."""
     _, result_dir = _scan_paths()
     payload = {
@@ -135,6 +135,7 @@ def write_scan_result(task_id: str, status: str, message: str, items=None):
         "status": str(status),
         "message": str(message or ""),
         "items": list(items or []),
+        "note": str(note or ""),
         "completed_at": time.time(),
     }
     _write_browser_state(result_dir / f"{str(task_id)}.json", payload)

@@ -79,12 +79,12 @@ def import_extension_cookies(context):
             return 0
     return 0
 
-def answer(request, status, message, items=None):
+def answer(request, status, message, items=None, note=''):
     """Publish one outcome under its task ID, then retire the request."""
     task_id = str(request.get('task_id') or '')
     if not task_id:
         return
-    instagram.write_scan_result(task_id, status, message, items or [])
+    instagram.write_scan_result(task_id, status, message, items or [], note=note)
     instagram.finish_scan_request(task_id)
 
 IDLE_CLOSE_SECONDS=60
@@ -104,6 +104,70 @@ def close_chrome(browser, context):
     for pg in list(context.pages):
         try: pg.close()
         except Exception: pass
+
+LINK_SELECTOR='a[href*="/reel/"],a[href*="/reels/"],a[href*="/p/"],a[href*="/tv/"]'
+POST_COUNT=re.compile(r'(\d[\d.,]*)\s*([KMB]?)\s+posts?\b', re.I)
+MAX_SCROLLS=160       # per pass
+STALL_SCROLLS=9       # scrolls without a new link before a pass ends
+FULL_SCROLLS=2        # the same, once the profile's own post count is reached
+SCAN_PASSES=3         # first pass plus reloads when posts are missing
+RETRY_WINDOW=200.0    # never start another pass after this many seconds
+
+def parse_post_count(text):
+    """The post count a profile header states ("28 posts", "1,234 posts",
+    "12.3K posts"), or None when it is not shown."""
+    match=POST_COUNT.search(str(text or ''))
+    if not match: return None
+    number, unit = match.group(1), match.group(2).upper()
+    try:
+        if unit: return int(float(number.replace(',','.'))*{'K':1e3,'M':1e6,'B':1e9}[unit])
+        return int(re.sub(r'[.,]','',number))
+    except ValueError:
+        return None
+
+def canonical_link(href):
+    parts=[x for x in urlparse(href).path.split('/') if x]
+    if len(parts) < 2 or not re.fullmatch(r'[A-Za-z0-9_-]+', parts[-1]): return None
+    kind=parts[-2].lower()
+    if kind not in {'p','reel','reels','tv'}: return None
+    return f"https://www.instagram.com/{'reel' if kind=='reels' else kind}/{parts[-1]}/"
+
+def collect_profile_links(page):
+    """Scroll the open profile; return (links, stated post count or None).
+
+    Instagram sometimes stops loading after the first 12 posts. A stall alone
+    therefore does not mean the end: while the header states more posts than
+    were found, the page is reloaded and scanned again.
+    """
+    links=[]; seen=set(); expected=None; started=time.monotonic()
+    for attempt in range(SCAN_PASSES):
+        if attempt:
+            page.reload(wait_until='domcontentloaded',timeout=60000)
+            page.wait_for_timeout(3500)
+        try: expected=parse_post_count(page.evaluate("() => (document.querySelector('header') || {}).innerText || ''")) or expected
+        except Exception: pass
+        stagnant=0; page_seen=set()
+        for _ in range(MAX_SCROLLS):
+            if page.is_closed(): return links, expected
+            before=len(page_seen)
+            for href in page.locator(LINK_SELECTOR).evaluate_all('els => els.map(a => a.href)'):
+                link=canonical_link(href)
+                if not link: continue
+                page_seen.add(link)
+                if link not in seen:
+                    seen.add(link); links.append(link)
+            stagnant=stagnant+1 if len(page_seen)==before else 0
+            if stagnant >= (FULL_SCROLLS if expected and len(links)>=expected else STALL_SCROLLS): break
+            page.evaluate('window.scrollTo(0, document.body.scrollHeight)')
+            page.wait_for_timeout(1200)
+        else:
+            break  # still loading at the scroll cap: a reload would not get further
+        if not expected or len(links)>=expected or time.monotonic()-started>RETRY_WINDOW: break
+    return links, expected
+
+def shortfall_note(found, expected):
+    if not expected or found>=expected: return ''
+    return f'Found only {found} of the {expected} posts this profile shows; Instagram did not load the rest. Run DISCOVER again later.'
 
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument('--limit',type=int,default=50)
@@ -191,26 +255,7 @@ def main():
                         state(status='scanning',message=f'Scanning currently open profile @{username}…',browser_url=current_url)
                         # Discover beyond the delivery batch. The batch limit controls
                         # how many NEW links are returned, not how far the profile is scanned.
-                        links=[]; link_set=set(); stagnant=0; previous=0
-                        for _ in range(160):
-                            if page.is_closed(): break
-                            found=page.locator('a[href*="/reel/"],a[href*="/reels/"],a[href*="/p/"],a[href*="/tv/"]').evaluate_all('els => els.map(a => a.href)')
-                            for href in found:
-                                parsed_href=urlparse(href)
-                                parts_href=[x for x in parsed_href.path.split('/') if x]
-                                if len(parts_href) >= 2 and parts_href[-2].lower() in {'p','reel','reels','tv'}:
-                                    shortcode=parts_href[-1]
-                                    if re.fullmatch(r'[A-Za-z0-9_-]+', shortcode):
-                                        kind=parts_href[-2].lower()
-                                        canonical_kind='reel' if kind in {'reel','reels'} else kind
-                                        canonical=f'https://www.instagram.com/{canonical_kind}/{shortcode}/'
-                                        if canonical not in link_set:
-                                            link_set.add(canonical); links.append(canonical)
-                            stagnant=stagnant+1 if len(links)==previous else 0
-                            if stagnant>=9: break
-                            previous=len(links)
-                            page.evaluate('window.scrollTo(0, document.body.scrollHeight)')
-                            page.wait_for_timeout(1200)
+                        links, expected = collect_profile_links(page)
                         cookies=context.cookies()
                         lines=['# Netscape HTTP Cookie File']
                         for c in cookies:
@@ -235,6 +280,7 @@ def main():
                         profile_state['emitted']=sorted(emitted)
                         profile_state['last_scan_at']=time.strftime('%Y-%m-%d %H:%M:%S')
                         profile_state['last_scan_found']=len(links)
+                        profile_state['last_scan_expected']=expected
                         PROFILE_PROGRESS.parent.mkdir(parents=True,exist_ok=True)
                         tmp=PROFILE_PROGRESS.with_suffix('.json.tmp')
                         tmp.write_text(json.dumps(progress,ensure_ascii=False,indent=2),encoding='utf-8'); tmp.replace(PROFILE_PROGRESS)
@@ -252,7 +298,9 @@ def main():
                             import json as _json
                             items.append({'platform':'Instagram','creator':username,'title':f'Instagram {kind} {shortcode}','source_url':link,'extractor_id':shortcode,'upload_date':None,'duration':None,'view_count':None,'description':None,'thumbnail':None,'metadata_json':_json.dumps(meta,ensure_ascii=False),'requested_creator':username})
                         message=(f'Profile scan: {len(items)} new links from @{username}; {len(links)} unique links visible in this scan. Run DISCOVER again for the next batch.' if items else f'No unseen links in the currently accessible portion of @{username}. The profile may be fully scanned or Instagram may have limited loading.')
-                        answer(request,'scanned',message,items)
+                        note=shortfall_note(len(links), expected)
+                        if note: message=f'{message} {note}' if items else note
+                        answer(request,'scanned',message,items,note=note)
                         armed=True; idle_since=time.time()
                         state(status='ready',message=message,result=[],browser_url=current_url,profile=username,discovered_total=len(links),new_batch_count=len(items))
                         # The result lives in its own file, so the profile tab can

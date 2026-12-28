@@ -65,6 +65,7 @@ they appear. `logs\worker.log` has the detail behind every sheet status.
 | "Chrome debugging connection closed." / "The Instagram browser stopped." | The dedicated window was closed during a scan | `DISCOVER` again; a closed window is reopened automatically once |
 | `QUEUED` · "Waiting for the dedicated Instagram browser to finish this scan." then `FAILED` · "The Instagram browser did not finish this scan after 3 waits…" | The dedicated window is closed, signed out or stuck on a challenge. Other rows keep running meanwhile | Open the window and sign in to Instagram, then `DISCOVER` again |
 | `IMPORTED` with "no new links" / "No unseen links in the currently accessible portion…" | Everything visible was already collected, or Instagram stopped loading more | Nothing to do, or try again later |
+| `IMPORTED` with "Found only … of the … posts this profile shows…" | Instagram stopped loading the grid, even after two automatic reloads; some posts may also be hidden from the grid | `DISCOVER` again later; already collected posts are kept |
 | "Instagram Chrome worker failed: …" | Unexpected browser error | See `data\instagram_browser_worker.log`; `DISCOVER` again |
 
 ## Downloads

@@ -906,6 +906,8 @@ class Worker:
             f"Profile scan: {len(items)} links · {imported['added']} new · "
             f"{imported['skipped']} already catalogued"
         )
+        if result.get("note"):
+            result_text += f" · {result['note']}"
         if task_store.complete(
             task_id, self.worker_id, result=result_text, content_ids=content_ids
         ):
