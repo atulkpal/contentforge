@@ -560,7 +560,7 @@ def _ensure_remote_panels(service):
         ["3. When discovery finishes, choose DOWNLOAD in column C to download on this PC."],
         ["4. CANCEL stops pending items for that source; RETRY requeues failed items."],
         ["5. DELETE removes the media of everything from that row but keeps the records, so it is never downloaded again; FORCE DOWNLOAD gets it back. Per post: Sheet Action in ALL CONTENT or a creator tab."],
-        ["Global Command: RUN permits work; PAUSE waits safely; STOP halts between files."],
+        ["Global Command: RUN permits work; PAUSE waits safely; STOP halts between files. UPDATE installs a downloader update when Last Message offers one."],
         ["Batch Size controls the maximum number downloaded per pass (1–50)."],
         ["The PC and ContentForge must remain running. Instagram access must remain authorised."],
         ["Column I (Task ID) is filled in by ContentForge. Do not edit it; clear it to re-issue a row."],
@@ -579,7 +579,7 @@ def _ensure_remote_panels(service):
             {"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": 2, "startColumnIndex": value_col, "endColumnIndex": value_col + 1},
              "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": str(v)} for v in [5, 10, 15, 20, 25, 50]]}, "strict": True, "showCustomUi": True}}},
             {"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 4, "endRowIndex": 5, "startColumnIndex": value_col, "endColumnIndex": value_col + 1},
-             "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in ["RUN", "PAUSE", "STOP"]]}, "strict": True, "showCustomUi": True}}},
+             "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in ["RUN", "PAUSE", "STOP", "UPDATE"]]}, "strict": True, "showCustomUi": True}}},
             {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": base, "endColumnIndex": base + 4}, "cell": header_fmt, "fields": "userEnteredFormat(backgroundColor,textFormat)"}},
             {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 3, "endRowIndex": 4, "startColumnIndex": base, "endColumnIndex": base + 4}, "cell": header_fmt, "fields": "userEnteredFormat(backgroundColor,textFormat)"}},
             {"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": base - 1, "endIndex": base}, "properties": {"pixelSize": 28}, "fields": "pixelSize"}},
@@ -820,6 +820,15 @@ def get_control():
     for row in values:
         if len(row) > 1 and row[0]: result[str(row[0])] = row[1]
     return result
+
+
+def set_global_command(value):
+    """Put the Global Command back after an UPDATE was taken."""
+    service = ensure_inbox()
+    _execute_with_backoff(service.spreadsheets().values().update(
+        spreadsheetId=spreadsheet_id(), range=_panel_range((5, 5), 1),
+        valueInputOption="RAW", body={"values": [[str(value)]]}))
+    _invalidate_reads(_panel_range((5, 8), 0, 1))
 
 
 def set_control_status(status, message=""):

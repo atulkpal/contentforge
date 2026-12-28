@@ -23,7 +23,7 @@ from database import (
 )
 import task_store
 import worker as worker_process
-from core import media, ui_tasks, worker_requests
+from core import media, ui_tasks, updates, worker_requests
 from creator_identity import owner_of, coauthor_names
 from core.library import format_options, instagram_card_summary, media_format
 from core.acquisition import (
@@ -124,6 +124,16 @@ def operations_panel():
         st.warning(sheets_sync.DISCONNECTED_MESSAGE)
     elif not config.spreadsheet_id():
         st.caption("Google Sheets is not set up, so the phone INBOX is off. Everything else works; set it up in Settings when you want it.")
+    found = updates.available()
+    if updates.install_requested():
+        st.caption("Update approved. The worker installs it after the current batch, then restarts itself.")
+    elif found:
+        st.info(f"Downloader update ready: {updates.describe(found)}. Old versions stop working when Instagram or YouTube change.")
+        if st.button("Install update", key="ops_update", type="primary", disabled=not online):
+            updates.request_install()
+            st.rerun()
+    elif updates.last_result():
+        st.caption(updates.last_result())
     left, right = st.columns(2)
     if online:
         if left.button("Restart worker", key="ops_restart", use_container_width=True,

@@ -17,6 +17,7 @@ Everything runs on your own machine. The catalogue lives in SQLite, the media li
 - **YouTube** — discovers channels, playlists and individual videos through `yt-dlp` and queues them.
 - **Downloads** — sequential batches, resumable, with per-file retry and error capture.
 - **Google Sheets (optional)** — a remote inbox. Paste a URL from your phone, choose `DISCOVER` or `DOWNLOAD`, and the PC picks it up. The sheet also mirrors the whole catalogue.
+- **Updates** — the worker looks for new versions of its downloaders once a day and installs them when you say yes.
 - **Local UI** — a Streamlit workspace for browsing, searching, inspecting and deleting what you collected.
 
 ## What it deliberately does not do
@@ -92,7 +93,7 @@ Inbox commands:
 | `DISCOVER` | Catalogue the URL's accessible items. Profile URLs are scanned in the dedicated browser. |
 | `DOWNLOAD` | Download queued items for that row, up to the batch size. |
 | `CANCEL` | Stop that row between files. Completed files are kept. |
-| `RETRY` | Requeue only the failed items for that row. |
+| `RETRY` | Requeue only the failed items for that row. (`DOWNLOAD` does the same once nothing else is left.) |
 | `DELETE` | Remove the media of everything from that row; the records stay, so it is never downloaded again. |
 | `FORCE DOWNLOAD` | Download that row's removed media again. |
 

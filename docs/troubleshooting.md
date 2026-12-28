@@ -76,6 +76,8 @@ they appear. `logs\worker.log` has the detail behind every sheet status.
 | "gallery-dl did not produce a media file for … (exit code …). Details: …" | Instagram refused (signed out, rate limited, private, removed) | Sign in through the extension or the dedicated window; wait if rate limited; `RETRY` later |
 | "Instagram download timed out for …" | Slow network or a stuck download | `RETRY` |
 | "Cannot determine Instagram shortcode; refusing to use a shared filename." / "Not a supported Instagram media URL: …" | The link is not a post or Reel link | Use a `/p/…`, `/reel/…` or `/tv/…` link |
+| "This video is not available" on every video of a channel that plays fine in the browser | YouTube changed and `yt-dlp` is too old | Install the update the worker offers (Global Command `UPDATE`, or **Install update** in the app), then `RETRY` |
+| "Update failed, still on the old version: …" (System panel) | No internet, a full disk, or a broken release | The old version was put back; try `UPDATE` again later |
 | "yt-dlp did not return download information." / "yt-dlp completed but the final media file could not be located." / "Downloader returned without a verifiable media file." | The platform changed or blocked the download | Update the tools: `.venv\Scripts\pip install -U yt-dlp gallery-dl`, then `RETRY` |
 | Many Instagram downloads fail at once after working before | Instagram changed and broke the downloader | `gallery-dl --version` must be at least the version in `requirements.txt`; update it as above |
 | Files land under `downloads\Instagram\Unknown Creator` | The post's metadata sidecar was missing | Delete that item in the Library and download it again; the creator is repaired from the new metadata |

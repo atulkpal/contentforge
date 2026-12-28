@@ -14,6 +14,15 @@ Nothing is sent to us. ContentForge has no Ashwath AI account, no server of
 ours and no analytics. Everything it works with stays on your computer and in
 your own Google account.
 
+## Checking for updates
+
+Once a day, and sooner if a whole batch of downloads fails, ContentForge asks
+PyPI (<https://pypi.org>, the official Python package site) for the newest
+version numbers of its two downloaders, `yt-dlp` and `gallery-dl`. If you
+approve an update, it is downloaded from there. Nothing about you or your
+library is sent; like any website, PyPI sees your internet address. To turn
+the check off, add `"update_check": false` to `data/config.json`.
+
 ## Google sign-in and Google Sheets
 
 Google Sheets is optional. If you connect it:

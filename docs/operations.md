@@ -188,6 +188,26 @@ the Sheet is touched. You can also delete the task in Task Scheduler
 If the logon task already runs one, the launcher's copy sees the lock and exits;
 double-clicking the batch file twice is safe for the same reason.
 
+## Downloader updates
+
+Instagram and YouTube change often, and an old `yt-dlp` or `gallery-dl` then
+fails on every post. Once a day (and within the hour when a whole batch fails)
+the worker reads the newest version numbers from PyPI. It installs nothing
+until you say yes:
+
+- **In the Sheet:** Last Message says "Update ready: …". Set **Global Command**
+  to `UPDATE`. The worker puts the command back to what it was.
+- **In the app:** Overview → System panel → **Install update**.
+
+The worker installs between batches, checks that the new versions start, and
+restarts itself (through the logon task when there is one, otherwise without a
+window). If anything fails, it puts the old versions back and carries on.
+
+The versions in `requirements.txt` are not changed, so running
+`setup_windows.bat` again can bring an older version back; the worker then
+offers the update again. To turn the daily look off, add
+`"update_check": false` to `data/config.json`.
+
 ## The UI and the worker
 
 The UI never downloads, discovers or calls Google. It queues work and shows it:

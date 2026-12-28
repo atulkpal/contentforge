@@ -477,3 +477,26 @@ def test_a_profile_row_downloads_every_post_of_that_creator_not_only_its_listed_
     assert all(a["status"] == "Downloaded" for a in database.get_assets()), \
         "posts not listed in the row's Content IDs were left behind"
     assert task_store.get_task("t1")["status"] == "DONE"
+
+def test_download_tries_again_when_everything_left_has_failed(env, monkeypatch):
+    env.asset("AAA", status="Failed")
+    env.asset("BBB", status="Downloaded")
+    calls = fake_downloads(monkeypatch)
+    env.task("t1", "https://example.com/list", "DOWNLOAD", content_ids="AAA, BBB")
+
+    env.worker().tick()
+
+    assert calls == ["AAA"]
+    assert task_store.get_task("t1")["status"] == "DONE"
+
+
+def test_download_leaves_failures_alone_while_posts_are_still_queued(env, monkeypatch):
+    env.asset("AAA", status="Failed")
+    env.asset("BBB")
+    calls = fake_downloads(monkeypatch)
+    env.task("t1", "https://example.com/list", "DOWNLOAD", content_ids="AAA, BBB")
+
+    env.worker().tick()
+
+    assert calls == ["BBB"]
+    assert task_store.get_task("t1")["status"] == "FAILED"

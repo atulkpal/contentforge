@@ -29,6 +29,25 @@ def _isolate_instagram_browser(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_updates(tmp_path, monkeypatch):
+    """No test asks PyPI, runs pip, or restarts a worker."""
+    from core import updates
+
+    monkeypatch.setattr(updates, "STATE_FILE", tmp_path / "updates.json")
+    monkeypatch.setattr(updates, "REQUEST_FILE", tmp_path / "update_request.json")
+
+    def offline(name):
+        raise OSError("offline in tests")
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a test tried to change this PC's installation")
+
+    monkeypatch.setattr(updates, "latest_version", offline)
+    monkeypatch.setattr(updates, "_run", refuse)
+    monkeypatch.setattr(updates, "spawn_successor", refuse)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_config(tmp_path, monkeypatch):
     """No test reads or writes the real data/config.json."""
     import config

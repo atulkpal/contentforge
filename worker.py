@@ -26,7 +26,7 @@ import instagram
 import sheet_tasks
 import sheets_sync
 import task_store
-from core import acquisition, media, ui_tasks, worker_requests
+from core import acquisition, media, ui_tasks, updates, worker_requests
 from core.osutil import pid_alive, process_started_at, write_json_atomic  # noqa: F401 - re-exported
 from redact import RedactingFilter
 from database import get_assets, initialize, recover_interrupted_downloads, update_asset_status
@@ -43,6 +43,7 @@ DEFAULT_POLL = 15.0
 SCAN_TIMEOUT = 300.0
 SETTINGS_REFRESH_INTERVAL = 300.0  # seconds between control/batch-size reads when idle
 SHEET_ACTION_INTERVAL = 30.0  # seconds between reads of the Sheet Action column
+UPDATE_ANSWER_INTERVAL = 30.0  # seconds between looks for UPDATE while one is on offer
 SCAN_POLL = 2.0
 # After a scan wait times out, other rows get a turn for this long before the
 # scan is waited on again; after SCAN_MAX_TIMEOUTS waits it fails (review #1).
@@ -190,6 +191,10 @@ class Worker:
         self._last_settings_refresh = -math.inf
         self._last_action_check = -math.inf
         self._last_control = None
+        self._last_update_look = -math.inf
+        self._update_wanted = False
+        self._batch_all_failed = False
+        self.restart_requested = False
         self._published = None
         self.scan_timeout = float(scan_timeout)
         self.scan_poll = float(scan_poll)
@@ -321,6 +326,10 @@ class Worker:
         except Exception:
             self.log.exception("could not read the global control")
             return "RUN"
+        if value == "UPDATE":
+            # A yes to the offered update, not a state: keep the one before it.
+            self._update_wanted = True
+            value = self._last_control or "RUN"
         value = value if value in {"RUN", "PAUSE", "STOP"} else "RUN"
         self._last_control = value
         return value
@@ -392,6 +401,10 @@ class Worker:
             except Exception as exc:  # noqa: BLE001
                 self.last_error = f"reaper failed: {exc}"[:2000]
                 self.log.exception("lease reaper failed")
+
+        if self.service_updates():
+            # Python still holds the old downloader; the next process runs the queue.
+            return self.last_summary
 
         ready = task_store.list_tasks(list(READY_STATUSES), limit=10000)
         self.queue_depth = len(ready)
@@ -532,6 +545,13 @@ class Worker:
         """
         if not self.remote_enabled or self.dry_run:
             return
+        if status in {"IDLE", "PAUSED"}:
+            found = updates.available()
+            if found:
+                if updates.last_result().startswith("Update failed"):
+                    message += " The last update try failed; details are in the app."
+                message = (f"{message} Update ready: {updates.describe(found)}. "
+                           "Set Global Command to UPDATE to install it.")
         value = (str(status), str(message))
         if value == self._published:
             return
@@ -590,6 +610,76 @@ class Worker:
         self._last_settings_refresh = time.monotonic()
         self.control()  # keeps global_command in the heartbeat fresh
         self.batch_size_for_tasks()  # and batch_size, for the UI's Downloads card
+
+    # -- downloader updates ---------------------------------------------------
+
+    def service_updates(self) -> bool:
+        """Look for downloader updates; install one the user said yes to.
+
+        Runs between tasks, so no download is ever cut off. True when an
+        update was installed and this worker must make way for a new one.
+        """
+        if self.dry_run:
+            return False
+        if updates.check_due(urgent=self._batch_all_failed):
+            self._batch_all_failed = False
+            try:
+                found = updates.check()
+                self.log.info("update check: %s", updates.describe(found) or "up to date")
+            except Exception as exc:  # noqa: BLE001 - offline is normal; tried again later
+                self.log.info("update check did not get through: %s", exc)
+
+        found = updates.available()
+        if (found and self.remote_enabled
+                and time.monotonic() - self._last_update_look >= UPDATE_ANSWER_INTERVAL):
+            self._last_update_look = time.monotonic()
+            self.control()  # notices UPDATE
+        from_app = updates.install_requested()
+        if not (self._update_wanted or from_app):
+            return False
+        return self._install_update(found)
+
+    def _install_update(self, found) -> bool:
+        # Take the yes back first: a failing update must not repeat forever.
+        if self._update_wanted:
+            try:
+                sheets_sync.set_global_command(self._last_control or "RUN")
+            except Exception:  # noqa: BLE001 - asked again on the next pass
+                self.log.exception("could not reset the Global Command; the update waits")
+                return False
+            self._update_wanted = False
+        updates.clear_request()
+        if not found:
+            updates.record_result("The downloaders are already up to date.")
+            self.log.info("update requested; already up to date")
+            return False
+        what = updates.describe(found)
+        self.publish_status("UPDATING", f"Installing {what}…")
+        self.heartbeat(status="UPDATING")
+        self.log.info("installing update: %s", what)
+        beating = threading.Event()
+
+        def beat():
+            while not beating.wait(HEARTBEAT_INTERVAL):
+                self.heartbeat(status="UPDATING")
+
+        beater = threading.Thread(target=beat, daemon=True)
+        beater.start()
+        try:
+            updates.install(found)
+        except Exception as exc:  # noqa: BLE001 - the old versions are back; carry on
+            self.last_error = f"Update failed: {exc}"[:2000]
+            updates.record_result(f"Update failed, still on the old version: {exc}"[:500])
+            self.log.exception("update failed")
+            return False
+        finally:
+            beating.set()
+            beater.join()
+        updates.record_result(f"Updated {what}.")
+        self.log.info("updated %s; restarting", what)
+        self.restart_requested = True
+        self.stop_event.set()
+        return True
 
     # -- per-post Sheet Actions (ALL CONTENT and creator tabs) ---------------
 
@@ -972,7 +1062,10 @@ class Worker:
             wanted = [value.strip() for value in content_ids.split(",") if value.strip()]
             assets = acquisition.select_assets(get_assets(), wanted)
 
-        if only_failed:
+        # A new DOWNLOAD on a row with nothing left but failures means "try
+        # again". It used to repeat the old failure without trying anything.
+        statuses = {str(a.get("status") or "").lower() for a in assets}
+        if only_failed or ("failed" in statuses and "queued" not in statuses):
             for asset in assets:
                 if str(asset.get("status") or "").lower() == "failed":
                     update_asset_status(asset["id"], "Queued", error=None)
@@ -980,17 +1073,13 @@ class Worker:
 
         pending = [a for a in assets if str(a.get("status") or "").lower() == "queued"]
         if not pending:
-            failed = [a for a in assets if str(a.get("status") or "").lower() == "failed"]
-            if failed:
-                self._finish_download(task, assets, content_ids)
-            else:
-                removed = sum(1 for a in assets if str(a.get("status") or "") == media.MEDIA_REMOVED)
-                result = f"All {len(assets)} item(s) already downloaded"
-                if removed:
-                    result += (f" ({removed} with media removed; choose FORCE DOWNLOAD"
-                               " to get them again)")
-                if task_store.complete(task_id, self.worker_id, result=result):
-                    self._write(task, "DOWNLOADED", result, content_ids=content_ids, command="")
+            removed = sum(1 for a in assets if str(a.get("status") or "") == media.MEDIA_REMOVED)
+            result = f"All {len(assets)} item(s) already downloaded"
+            if removed:
+                result += (f" ({removed} with media removed; choose FORCE DOWNLOAD"
+                           " to get them again)")
+            if task_store.complete(task_id, self.worker_id, result=result):
+                self._write(task, "DOWNLOADED", result, content_ids=content_ids, command="")
             return
 
         batch_size = self.batch_size_for_tasks()
@@ -1065,6 +1154,8 @@ class Worker:
                 content_ids=content_ids.strip(), command="DOWNLOAD",
             )
         elif failed:
+            # Everything failing usually means the site changed: look for an update.
+            self._batch_all_failed = downloaded == 0
             error = f"Downloaded {downloaded}/{total} · {failed} failed"
             if task_store.fail(task_id, self.worker_id, error):
                 self._write(task, "FAILED", error, content_ids=content_ids, command="")
@@ -1100,6 +1191,8 @@ def build_parser():
                         help="reconcile and report without writing to the sheet or the queue")
     parser.add_argument("--poll", type=float, default=DEFAULT_POLL,
                         help=f"seconds between passes (default {DEFAULT_POLL:.0f})")
+    parser.add_argument("--replace", type=int, metavar="PID",
+                        help="take over from this worker once it has ended (used after an update)")
     parser.add_argument("--log-level", default="INFO", help="DEBUG, INFO, WARNING, ERROR")
     return parser
 
@@ -1108,6 +1201,8 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     # Under pythonw (the logon task) there is no console; log to the file only.
     logger = configure_logging(level=args.log_level, console=sys.stderr is not None)
+    if args.replace and updates.hand_over(args.replace, worker_alive):
+        return 0
     worker = Worker(poll_interval=args.poll, dry_run=args.dry_run, logger=logger)
     if not worker.start():
         return 1
@@ -1121,6 +1216,8 @@ def main(argv=None) -> int:
         worker.stop_event.set()
     finally:
         worker.stop()
+    if worker.restart_requested:
+        updates.spawn_successor()
     return 0
 
 
